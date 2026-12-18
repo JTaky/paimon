@@ -21,7 +21,6 @@ package org.apache.paimon.flink.sink.cdc;
 import org.apache.paimon.catalog.CatalogLoader;
 import org.apache.paimon.catalog.Identifier;
 import org.apache.paimon.flink.action.cdc.TypeMapping;
-import org.apache.paimon.schema.SchemaChange;
 import org.apache.paimon.schema.SchemaManager;
 import org.apache.paimon.types.DataField;
 import org.apache.paimon.types.FieldIdentifier;
@@ -73,9 +72,7 @@ public class UpdatedDataFieldsProcessFunction
                         actualUpdatedDataFields,
                         updatedSchema.primaryKeys(),
                         updatedSchema.comment());
-        for (SchemaChange schemaChange : extractSchemaChanges(schemaManager, actualUpdatedSchema)) {
-            applySchemaChange(schemaManager, schemaChange, identifier, actualUpdatedSchema);
-        }
+        applySchemaChanges(schemaManager, identifier, actualUpdatedSchema);
         /*
          * Here, actualUpdatedDataFields cannot be used to update latestFields because there is a
          * non-SchemaChange.AddColumn scenario. Otherwise, the previously existing fields cannot be

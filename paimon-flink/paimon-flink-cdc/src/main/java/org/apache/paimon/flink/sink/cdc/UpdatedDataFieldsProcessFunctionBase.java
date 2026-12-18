@@ -35,6 +35,7 @@ import org.apache.paimon.types.FieldIdentifier;
 import org.apache.paimon.types.MapType;
 import org.apache.paimon.types.MultisetType;
 import org.apache.paimon.types.RowType;
+import org.apache.paimon.utils.LazyField;
 import org.apache.paimon.utils.StringUtils;
 
 import org.apache.flink.api.common.functions.OpenContext;
@@ -57,6 +58,8 @@ public abstract class UpdatedDataFieldsProcessFunctionBase<I, O> extends Process
 
     private static final Logger LOG =
             LoggerFactory.getLogger(UpdatedDataFieldsProcessFunctionBase.class);
+
+    private static final int MAX_ALTER_TABLE_ATTEMPTS = 3;
 
     protected final CatalogLoader catalogLoader;
     private final TypeMapping typeMapping;
@@ -106,43 +109,77 @@ public abstract class UpdatedDataFieldsProcessFunctionBase<I, O> extends Process
         this.caseSensitive = this.catalog.caseSensitive();
     }
 
-    protected void applySchemaChange(
-            SchemaManager schemaManager,
-            SchemaChange schemaChange,
+    /**
+     * Applies all schema changes between the latest table schema and {@code newSchema} with a
+     * single {@link Catalog#alterTable(Identifier, List, boolean)} call, so that one incoming CDC
+     * schema produces at most one new schema version.
+     *
+     * <p>If the alter fails because a column was added concurrently, the latest schema is reloaded
+     * and the changes are extracted again, up to {@link #MAX_ALTER_TABLE_ATTEMPTS} times.
+     */
+    protected void applySchemaChanges(
+            SchemaManager schemaManager, Identifier identifier, CdcSchema newSchema)
+            throws Exception {
+        for (int attempt = 1; ; attempt++) {
+            TableSchema latestSchema =
+                    schemaManager.latestOrThrow("Table does not exist. This is unexpected.");
+            List<SchemaChange> schemaChanges =
+                    filterSchemaChanges(
+                            latestSchema,
+                            extractSchemaChanges(latestSchema, newSchema),
+                            identifier,
+                            newSchema);
+            if (schemaChanges.isEmpty()) {
+                return;
+            }
+            try {
+                catalog.alterTable(identifier, schemaChanges, false);
+                return;
+            } catch (Catalog.ColumnAlreadyExistException e) {
+                if (attempt >= MAX_ALTER_TABLE_ATTEMPTS) {
+                    throw e;
+                }
+                LOG.info(
+                        "Table {} was altered concurrently, retrying schema changes (attempt {}).",
+                        identifier,
+                        attempt,
+                        e);
+            }
+        }
+    }
+
+    /**
+     * Validates the schema changes in order and returns the ones to apply. Each change is checked
+     * against the schema produced by the previously accepted changes, which is the schema it would
+     * see if it were applied on its own.
+     */
+    private List<SchemaChange> filterSchemaChanges(
+            TableSchema latestSchema,
+            List<SchemaChange> schemaChanges,
             Identifier identifier,
             CdcSchema newSchema)
             throws Exception {
-        if (schemaChange instanceof SchemaChange.AddColumn) {
-            try {
-                catalog.alterTable(identifier, schemaChange, false);
-            } catch (Catalog.ColumnAlreadyExistException e) {
-                // This is normal. For example when a table is split into multiple database tables,
-                // all these tables will be added the same column. However, schemaManager can't
-                // handle duplicated column adds, so we just catch the exception and log it.
-                if (LOG.isDebugEnabled()) {
-                    LOG.debug(
-                            "Failed to perform SchemaChange.AddColumn {}, "
-                                    + "possibly due to duplicated column name",
-                            schemaChange,
-                            e);
-                }
-            }
-        } else if (schemaChange instanceof SchemaChange.UpdateColumnType) {
-            SchemaChange.UpdateColumnType updateColumnType =
-                    (SchemaChange.UpdateColumnType) schemaChange;
-            String topLevelFieldName = updateColumnType.fieldNames()[0];
-            TableSchema oldSchema =
-                    schemaManager.latestOrThrow("Table does not exist. This is unexpected.");
-            DataType oldTopLevelFieldType = findTopLevelType(oldSchema.fields(), topLevelFieldName);
-            DataType newTopLevelFieldType = findTopLevelType(newSchema.fields(), topLevelFieldName);
+        // only option changes depend on snapshots, and they are never generated here
+        LazyField<Boolean> hasSnapshots = new LazyField<>(() -> false);
+        LazyField<Identifier> lazyIdentifier = new LazyField<>(() -> identifier);
+        TableSchema currentSchema = latestSchema;
+        List<SchemaChange> result = new ArrayList<>();
+        for (SchemaChange schemaChange : schemaChanges) {
+            if (schemaChange instanceof SchemaChange.UpdateColumnType) {
+                String topLevelFieldName =
+                        ((SchemaChange.UpdateColumnType) schemaChange).fieldNames()[0];
+                DataType oldTopLevelFieldType =
+                        findTopLevelType(currentSchema.fields(), topLevelFieldName);
+                DataType newTopLevelFieldType =
+                        findTopLevelType(newSchema.fields(), topLevelFieldName);
 
-            // For complex types, extract the top level type to check type context (e.g.,
-            // ARRAY<BIGINT> instead of just BIGINT)
-            switch (canConvert(oldTopLevelFieldType, newTopLevelFieldType, typeMapping)) {
-                case CONVERT:
-                    catalog.alterTable(identifier, schemaChange, false);
-                    break;
-                case EXCEPTION:
+                // For complex types, extract the top level type to check type context (e.g.,
+                // ARRAY<BIGINT> instead of just BIGINT)
+                ConvertAction action =
+                        canConvert(oldTopLevelFieldType, newTopLevelFieldType, typeMapping);
+                if (action == ConvertAction.IGNORE) {
+                    continue;
+                } else if (action == ConvertAction.EXCEPTION) {
                     throw new UnsupportedOperationException(
                             String.format(
                                     "Cannot convert field %s from type %s to %s of Paimon table %s.",
@@ -150,20 +187,41 @@ public abstract class UpdatedDataFieldsProcessFunctionBase<I, O> extends Process
                                     oldTopLevelFieldType,
                                     newTopLevelFieldType,
                                     identifier.getFullName()));
+                }
+            } else if (!(schemaChange instanceof SchemaChange.AddColumn)
+                    && !(schemaChange instanceof SchemaChange.UpdateColumnComment)
+                    && !(schemaChange instanceof SchemaChange.UpdateComment)) {
+                throw new UnsupportedOperationException(
+                        "Unsupported schema change class "
+                                + schemaChange.getClass().getName()
+                                + ", content "
+                                + schemaChange
+                                + ", table "
+                                + identifier);
             }
-        } else if (schemaChange instanceof SchemaChange.UpdateColumnComment) {
-            catalog.alterTable(identifier, schemaChange, false);
-        } else if (schemaChange instanceof SchemaChange.UpdateComment) {
-            catalog.alterTable(identifier, schemaChange, false);
-        } else {
-            throw new UnsupportedOperationException(
-                    "Unsupported schema change class "
-                            + schemaChange.getClass().getName()
-                            + ", content "
-                            + schemaChange
-                            + ", table "
-                            + identifier);
+
+            try {
+                currentSchema =
+                        SchemaManager.generateTableSchema(
+                                currentSchema,
+                                Collections.singletonList(schemaChange),
+                                hasSnapshots,
+                                lazyIdentifier);
+            } catch (Catalog.ColumnAlreadyExistException e) {
+                // This is normal. For example when a table is split into multiple database tables,
+                // all these tables will be added the same column. However, schemaManager can't
+                // handle duplicated column adds, so we just skip the change and log it.
+                if (LOG.isDebugEnabled()) {
+                    LOG.debug(
+                            "Skip SchemaChange.AddColumn {}, possibly due to duplicated column name",
+                            schemaChange,
+                            e);
+                }
+                continue;
+            }
+            result.add(schemaChange);
         }
+        return result;
     }
 
     private DataType findTopLevelType(List<DataField> fields, String name) {
@@ -362,8 +420,7 @@ public abstract class UpdatedDataFieldsProcessFunctionBase<I, O> extends Process
     }
 
     protected List<SchemaChange> extractSchemaChanges(
-            SchemaManager schemaManager, CdcSchema updatedSchema) {
-        TableSchema oldTableSchema = schemaManager.latest().get();
+            TableSchema oldTableSchema, CdcSchema updatedSchema) {
         RowType oldRowType = oldTableSchema.logicalRowType();
         Map<String, DataField> oldFields = new HashMap<>();
         for (DataField oldField : oldRowType.getFields()) {

@@ -23,7 +23,6 @@ import org.apache.paimon.catalog.CatalogLoader;
 import org.apache.paimon.catalog.Identifier;
 import org.apache.paimon.flink.action.cdc.TypeMapping;
 import org.apache.paimon.schema.FileSystemSchemaManager;
-import org.apache.paimon.schema.SchemaChange;
 import org.apache.paimon.schema.SchemaManager;
 import org.apache.paimon.table.FileStoreTable;
 import org.apache.paimon.types.DataField;
@@ -100,9 +99,7 @@ public class MultiTableUpdatedDataFieldsProcessFunction
                         actualUpdatedDataFields,
                         updatedSchema.f1.primaryKeys(),
                         updatedSchema.f1.comment());
-        for (SchemaChange schemaChange : extractSchemaChanges(schemaManager, actualUpdatedSchema)) {
-            applySchemaChange(schemaManager, schemaChange, tableId, actualUpdatedSchema);
-        }
+        applySchemaChanges(schemaManager, tableId, actualUpdatedSchema);
         /*
          * Here, actualUpdatedDataFields cannot be used to update latestFields because there is a
          * non-SchemaChange.AddColumn scenario. Otherwise, the previously existing fields cannot be
