@@ -18,8 +18,12 @@
 
 package org.apache.paimon.flink.sink;
 
+import org.apache.paimon.catalog.Identifier;
 import org.apache.paimon.flink.sink.state.OperatorBackendStateStore;
 import org.apache.paimon.flink.utils.RuntimeContextUtils;
+import org.apache.paimon.manifest.ManifestCommittable;
+import org.apache.paimon.manifest.RciiCommitLag;
+import org.apache.paimon.manifest.WrappedManifestCommittable;
 import org.apache.paimon.utils.Preconditions;
 
 import org.apache.flink.runtime.state.StateInitializationContext;
@@ -31,10 +35,13 @@ import org.apache.flink.streaming.api.operators.StreamOperatorParameters;
 import org.apache.flink.streaming.api.watermark.Watermark;
 import org.apache.flink.streaming.runtime.streamrecord.StreamRecord;
 
+import javax.annotation.Nullable;
+
 import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.Deque;
+import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.NavigableMap;
@@ -85,6 +92,9 @@ public class CommitterOperator<CommitT, GlobalCommitT> extends AbstractStreamOpe
 
     private transient long currentWatermark;
 
+    // Only stamped multiplex envelopes contribute. Never infer input from a file committable.
+    @Nullable private transient Map<Long, Map<Identifier, Long>> inputMinByCheckpoint;
+
     private transient boolean endInput;
 
     private transient String commitUser;
@@ -124,6 +134,9 @@ public class CommitterOperator<CommitT, GlobalCommitT> extends AbstractStreamOpe
 
         this.currentWatermark = Long.MIN_VALUE;
         this.endInput = false;
+        if (RciiCommitLag.reporterClassName() != null) {
+            inputMinByCheckpoint = new HashMap<>();
+        }
         // each job can only have one user name and this name must be consistent across restarts
         // we cannot use job id as commit user name here because user may change job id by creating
         // a savepoint, stop the job and then resume from savepoint
@@ -225,6 +238,15 @@ public class CommitterOperator<CommitT, GlobalCommitT> extends AbstractStreamOpe
 
     @Override
     public void processElement(StreamRecord<CommitT> element) {
+        if (inputMinByCheckpoint != null
+                && element.hasTimestamp()
+                && element.getValue() instanceof MultiTableCommittable) {
+            MultiTableCommittable committable = (MultiTableCommittable) element.getValue();
+            Identifier table = Identifier.create(committable.getDatabase(), committable.getTable());
+            inputMinByCheckpoint
+                    .computeIfAbsent(committable.checkpointId(), id -> new HashMap<>())
+                    .merge(table, element.getTimestamp(), Math::min);
+        }
         output.collect(element);
         this.inputs.add(element.getValue());
     }
@@ -233,6 +255,9 @@ public class CommitterOperator<CommitT, GlobalCommitT> extends AbstractStreamOpe
     public void close() throws Exception {
         committablesPerCheckpoint.clear();
         inputs.clear();
+        if (inputMinByCheckpoint != null) {
+            inputMinByCheckpoint.clear();
+        }
         if (committer != null) {
             committer.close();
         }
@@ -249,6 +274,7 @@ public class CommitterOperator<CommitT, GlobalCommitT> extends AbstractStreamOpe
         for (Map.Entry<Long, List<CommitT>> entry : grouped.entrySet()) {
             Long cp = entry.getKey();
             List<CommitT> committables = entry.getValue();
+            GlobalCommitT commitT;
             // To prevent the asynchronous completion of tasks with multiple concurrent bounded
             // stream inputs, which leads to some tasks passing a Committable with cp =
             // END_INPUT_CHECKPOINT_ID during the endInput method call of the current checkpoint,
@@ -259,13 +285,12 @@ public class CommitterOperator<CommitT, GlobalCommitT> extends AbstractStreamOpe
                     && cp == END_INPUT_CHECKPOINT_ID
                     && committablesPerCheckpoint.containsKey(cp)) {
                 // Merge the END_INPUT_CHECKPOINT_ID committables here.
-                GlobalCommitT commitT =
+                commitT =
                         committer.combine(
                                 cp,
                                 currentWatermark,
                                 committablesPerCheckpoint.get(cp),
                                 committables);
-                committablesPerCheckpoint.put(cp, commitT);
             } else if (committablesPerCheckpoint.containsKey(cp)) {
                 throw new RuntimeException(
                         String.format(
@@ -274,10 +299,37 @@ public class CommitterOperator<CommitT, GlobalCommitT> extends AbstractStreamOpe
                                         + "and the subsequent files is %s",
                                 committablesPerCheckpoint.get(cp), committables));
             } else {
-                committablesPerCheckpoint.put(cp, toCommittables(cp, committables));
+                commitT = toCommittables(cp, committables);
             }
+            if (inputMinByCheckpoint != null) {
+                Map<Identifier, Long> minima = inputMinByCheckpoint.remove(cp);
+                if (minima != null && commitT instanceof WrappedManifestCommittable) {
+                    mergeInputMinima((WrappedManifestCommittable) commitT, minima);
+                }
+            }
+            committablesPerCheckpoint.put(cp, commitT);
         }
 
         this.inputs.clear();
+    }
+
+    private static void mergeInputMinima(
+            WrappedManifestCommittable wrapped, Map<Identifier, Long> minima) {
+        for (Map.Entry<Identifier, Long> entry : minima.entrySet()) {
+            ManifestCommittable manifest = wrapped.manifestCommittables().get(entry.getKey());
+            if (manifest != null) {
+                long minimum = entry.getValue();
+                // Bounded writers can finish in different checkpoints and reuse the end-input id.
+                String previous = manifest.properties().get(RciiCommitLag.INPUT_MIN_MS);
+                if (previous != null) {
+                    minimum = Math.min(minimum, RciiCommitLag.parseInputMin(previous));
+                }
+                manifest.addProperty(
+                        RciiCommitLag.INPUT_MIN_MS,
+                        minimum == RciiCommitLag.UNKNOWN_TIMESTAMP
+                                ? "unknown"
+                                : Long.toString(minimum));
+            }
+        }
     }
 }

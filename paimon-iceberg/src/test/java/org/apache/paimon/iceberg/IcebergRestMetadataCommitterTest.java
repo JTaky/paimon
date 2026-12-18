@@ -19,6 +19,7 @@
 package org.apache.paimon.iceberg;
 
 import org.apache.paimon.CoreOptions;
+import org.apache.paimon.Snapshot.CommitKind;
 import org.apache.paimon.catalog.FileSystemCatalog;
 import org.apache.paimon.catalog.Identifier;
 import org.apache.paimon.data.BinaryRow;
@@ -30,29 +31,38 @@ import org.apache.paimon.fs.Path;
 import org.apache.paimon.fs.local.LocalFileIO;
 import org.apache.paimon.iceberg.metadata.IcebergMetadata;
 import org.apache.paimon.iceberg.metadata.IcebergSnapshot;
+import org.apache.paimon.manifest.ManifestCommittable;
 import org.apache.paimon.options.MemorySize;
 import org.apache.paimon.options.Options;
 import org.apache.paimon.schema.SchemaChange;
 import org.apache.paimon.schema.SchemaManager;
 import org.apache.paimon.table.FileStoreTable;
+import org.apache.paimon.table.sink.CommitMessage;
 import org.apache.paimon.table.sink.TableCommitImpl;
 import org.apache.paimon.table.sink.TableWriteImpl;
 import org.apache.paimon.types.DataType;
 import org.apache.paimon.types.DataTypes;
 import org.apache.paimon.types.RowType;
+import org.apache.paimon.utils.CommonTestUtils;
 
+import com.sun.net.httpserver.HttpExchange;
+import com.sun.net.httpserver.HttpServer;
 import org.apache.iceberg.BaseTable;
 import org.apache.iceberg.CatalogProperties;
 import org.apache.iceberg.PartitionSpec;
 import org.apache.iceberg.Schema;
 import org.apache.iceberg.Table;
+import org.apache.iceberg.TableMetadata;
+import org.apache.iceberg.TableOperations;
 import org.apache.iceberg.catalog.Namespace;
 import org.apache.iceberg.catalog.TableIdentifier;
 import org.apache.iceberg.data.IcebergGenerics;
 import org.apache.iceberg.data.Record;
+import org.apache.iceberg.exceptions.CommitStateUnknownException;
 import org.apache.iceberg.hadoop.HadoopCatalog;
 import org.apache.iceberg.io.CloseableIterable;
 import org.apache.iceberg.relocated.com.google.common.collect.ImmutableList;
+import org.apache.iceberg.relocated.com.google.common.io.ByteStreams;
 import org.apache.iceberg.rest.RESTCatalog;
 import org.apache.iceberg.rest.RESTCatalogServer;
 import org.apache.iceberg.rest.RESTServerExtension;
@@ -60,9 +70,19 @@ import org.apache.iceberg.types.Types;
 import org.apache.iceberg.types.Types.NestedField;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.Timeout;
 import org.junit.jupiter.api.extension.RegisterExtension;
 import org.junit.jupiter.api.io.TempDir;
 
+import java.io.IOException;
+import java.io.InputStream;
+import java.io.OutputStream;
+import java.lang.reflect.Field;
+import java.net.HttpURLConnection;
+import java.net.InetSocketAddress;
+import java.net.URI;
+import java.net.UnknownHostException;
+import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
@@ -71,13 +91,28 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.UUID;
+import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.ThreadLocalRandom;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.BiFunction;
 import java.util.function.Function;
+import java.util.function.ObjLongConsumer;
 import java.util.stream.Collectors;
 
 import static org.apache.paimon.iceberg.IcebergCommitCallback.catalogTableMetadataPath;
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.mockito.AdditionalAnswers.delegatesTo;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyLong;
+import static org.mockito.Mockito.atLeastOnce;
+import static org.mockito.Mockito.doAnswer;
+import static org.mockito.Mockito.doNothing;
+import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.spy;
+import static org.mockito.Mockito.verify;
 
 /** Test for {@link IcebergRestMetadataCommitter}. */
 public class IcebergRestMetadataCommitterTest {
@@ -96,6 +131,8 @@ public class IcebergRestMetadataCommitterTest {
     @TempDir public java.nio.file.Path tempDir;
 
     protected static RESTCatalog restCatalog;
+
+    private static final String INPUT_MIN = "dd.rcii.input-min-ms";
 
     @BeforeEach
     public void setUp() {
@@ -410,6 +447,178 @@ public class IcebergRestMetadataCommitterTest {
         // 1 metadata for createTable + 4 history metadata
         assertThat(((BaseTable) icebergTable).operations().current().previousFiles().size())
                 .isEqualTo(5);
+
+        write.close();
+        commit.close();
+    }
+
+    @Test
+    public void testCustomTablePropertiesPassthrough() throws Exception {
+        RowType rowType =
+                RowType.of(
+                        new DataType[] {DataTypes.INT(), DataTypes.INT()}, new String[] {"k", "v"});
+        Map<String, String> customOptions = new HashMap<>();
+        customOptions.put(IcebergOptions.TABLE_PROPERTIES_PREFIX + "dd.table-color", "blue");
+        FileStoreTable table =
+                createPaimonTable(
+                        rowType,
+                        Collections.emptyList(),
+                        Collections.singletonList("k"),
+                        1,
+                        "avro",
+                        customOptions);
+
+        String commitUser = UUID.randomUUID().toString();
+        TableWriteImpl<?> write = table.newWrite(commitUser);
+        TableCommitImpl commit = table.newCommit(commitUser);
+
+        // Custom property should be set on initial table creation.
+        write.write(GenericRow.of(1, 10));
+        commit.commit(1, write.prepareCommit(false, 1));
+        Table icebergTable = restCatalog.loadTable(TableIdentifier.of("mydb", "t"));
+        assertThat(icebergTable.properties()).containsEntry("dd.table-color", "blue");
+
+        // Custom property should persist across a follow-up commit.
+        write.write(GenericRow.of(2, 20));
+        write.compact(BinaryRow.EMPTY_ROW, 0, true);
+        commit.commit(2, write.prepareCommit(true, 2));
+        icebergTable = restCatalog.loadTable(TableIdentifier.of("mydb", "t"));
+        assertThat(icebergTable.properties()).containsEntry("dd.table-color", "blue");
+
+        write.close();
+        commit.close();
+    }
+
+    @Test
+    public void testCustomTablePropertyCollidingWithReservedKeyIsIgnored() throws Exception {
+        RowType rowType =
+                RowType.of(
+                        new DataType[] {DataTypes.INT(), DataTypes.INT()}, new String[] {"k", "v"});
+        Map<String, String> customOptions = new HashMap<>();
+        // "format-version" is an Iceberg-reserved property key; Iceberg's TableMetadata
+        // rejects it if present in a SetProperties update, so it must be filtered out
+        // rather than crashing the commit.
+        customOptions.put(IcebergOptions.TABLE_PROPERTIES_PREFIX + "format-version", "99");
+        customOptions.put(IcebergOptions.TABLE_PROPERTIES_PREFIX + "dd.table-color", "green");
+        FileStoreTable table =
+                createPaimonTable(
+                        rowType,
+                        Collections.emptyList(),
+                        Collections.singletonList("k"),
+                        1,
+                        "avro",
+                        customOptions);
+
+        String commitUser = UUID.randomUUID().toString();
+        TableWriteImpl<?> write = table.newWrite(commitUser);
+        TableCommitImpl commit = table.newCommit(commitUser);
+
+        write.write(GenericRow.of(1, 10));
+        commit.commit(1, write.prepareCommit(false, 1));
+
+        Table icebergTable = restCatalog.loadTable(TableIdentifier.of("mydb", "t"));
+        assertThat(icebergTable.properties()).containsEntry("dd.table-color", "green");
+        assertThat(icebergTable.properties()).doesNotContainKey("format-version");
+
+        write.close();
+        commit.close();
+    }
+
+    @Test
+    public void testCustomTablePropertyCollidingWithManagedKeyIsIgnored() throws Exception {
+        RowType rowType =
+                RowType.of(
+                        new DataType[] {DataTypes.INT(), DataTypes.INT()}, new String[] {"k", "v"});
+        Map<String, String> customOptions = new HashMap<>();
+        // "write.metadata.previous-versions-max" is a key Paimon itself manages via the dedicated
+        // metadata.iceberg.previous-versions-max option; a custom property colliding with it must
+        // not override the dedicated option's value.
+        customOptions.put(
+                IcebergOptions.TABLE_PROPERTIES_PREFIX + "write.metadata.previous-versions-max",
+                "99");
+        customOptions.put(IcebergOptions.TABLE_PROPERTIES_PREFIX + "dd.table-color", "purple");
+        FileStoreTable table =
+                createPaimonTable(
+                        rowType,
+                        Collections.emptyList(),
+                        Collections.singletonList("k"),
+                        1,
+                        "avro",
+                        customOptions);
+
+        String commitUser = UUID.randomUUID().toString();
+        TableWriteImpl<?> write = table.newWrite(commitUser);
+        TableCommitImpl commit = table.newCommit(commitUser);
+
+        write.write(GenericRow.of(1, 10));
+        commit.commit(1, write.prepareCommit(false, 1));
+
+        Table icebergTable = restCatalog.loadTable(TableIdentifier.of("mydb", "t"));
+        assertThat(icebergTable.properties()).containsEntry("dd.table-color", "purple");
+        assertThat(icebergTable.properties())
+                .containsEntry("write.metadata.previous-versions-max", "1");
+
+        write.close();
+        commit.close();
+    }
+
+    @Test
+    public void testCustomTablePropertiesSurviveTableRecreate() throws Exception {
+        RowType rowType =
+                RowType.of(
+                        new DataType[] {DataTypes.INT(), DataTypes.INT()}, new String[] {"k", "v"});
+        Map<String, String> customOptions = new HashMap<>();
+        customOptions.put(IcebergOptions.TABLE_PROPERTIES_PREFIX + "dd.table-color", "blue");
+        FileStoreTable table =
+                createPaimonTable(
+                        rowType,
+                        Collections.emptyList(),
+                        Collections.singletonList("k"),
+                        1,
+                        "avro",
+                        customOptions);
+
+        String commitUser = UUID.randomUUID().toString();
+        TableWriteImpl<?> write = table.newWrite(commitUser);
+        TableCommitImpl commit = table.newCommit(commitUser);
+
+        write.write(GenericRow.of(1, 10));
+        write.write(GenericRow.of(2, 20));
+        commit.commit(1, write.prepareCommit(false, 1));
+
+        write.write(GenericRow.of(1, 11));
+        write.write(GenericRow.of(3, 30));
+        write.compact(BinaryRow.EMPTY_ROW, 0, true);
+        commit.commit(2, write.prepareCommit(true, 2));
+
+        // Disable and re-enable Iceberg compatibility, forcing the REST committer down the
+        // updatesForIncorrectBase() -> recreateTable() (drop-and-recreate) path on the next
+        // commit, since the base metadata Paimon last wrote is now stale.
+        Map<String, String> options = new HashMap<>();
+        options.put(IcebergOptions.METADATA_ICEBERG_STORAGE.key(), "disabled");
+        table = table.copy(options);
+        write.close();
+        write = table.newWrite(commitUser);
+        commit.close();
+        commit = table.newCommit(commitUser);
+
+        write.write(GenericRow.of(4, 40));
+        write.compact(BinaryRow.EMPTY_ROW, 0, true);
+        commit.commit(3, write.prepareCommit(true, 3));
+
+        options.put(IcebergOptions.METADATA_ICEBERG_STORAGE.key(), "rest-catalog");
+        table = table.copy(options);
+        write.close();
+        write = table.newWrite(commitUser);
+        commit.close();
+        commit = table.newCommit(commitUser);
+
+        write.write(GenericRow.of(5, 50));
+        write.compact(BinaryRow.EMPTY_ROW, 0, true);
+        commit.commit(4, write.prepareCommit(true, 4));
+
+        Table icebergTable = restCatalog.loadTable(TableIdentifier.of("mydb", "t"));
+        assertThat(icebergTable.properties()).containsEntry("dd.table-color", "blue");
 
         write.close();
         commit.close();
@@ -992,6 +1201,692 @@ public class IcebergRestMetadataCommitterTest {
         assertThat(IcebergRestMetadataCommitter.toRestLocation(null)).isNull();
     }
 
+    @Test
+    public void testUnknownHostIsRetried() throws Exception {
+        RowType rowType =
+                RowType.of(
+                        new DataType[] {DataTypes.INT(), DataTypes.INT()}, new String[] {"k", "v"});
+        FileStoreTable table =
+                createPaimonTable(
+                        rowType,
+                        Collections.emptyList(),
+                        Collections.singletonList("k"),
+                        1,
+                        "avro",
+                        Collections.emptyMap());
+
+        String commitUser = UUID.randomUUID().toString();
+        TableWriteImpl<?> write = table.newWrite(commitUser);
+        TableCommitImpl commit = table.newCommit(commitUser);
+
+        write.write(GenericRow.of(1, 10));
+        commit.commit(1, write.prepareCommit(false, 1));
+
+        IcebergRestMetadataCommitter committer = disableUnknownHostRetryDelay(commit);
+        AtomicInteger failuresRemaining =
+                armNamespaceFailures(
+                        committer,
+                        2,
+                        new RuntimeException(new UnknownHostException("simulated DNS failure")));
+
+        write.write(GenericRow.of(2, 20));
+        write.compact(BinaryRow.EMPTY_ROW, 0, true);
+        commit.commit(2, write.prepareCommit(true, 2));
+
+        assertThat(failuresRemaining).hasValue(0);
+        assertThat(getIcebergResult()).containsExactlyInAnyOrder("Record(1, 10)", "Record(2, 20)");
+
+        restCatalog.dropTable(TableIdentifier.of("mydb", "t"));
+        write.close();
+        commit.close();
+    }
+
+    @Test
+    public void testUnknownHostExhaustionDoesNotCrashAndNextCommitSelfHeals() throws Exception {
+        RowType rowType =
+                RowType.of(
+                        new DataType[] {DataTypes.INT(), DataTypes.INT()}, new String[] {"k", "v"});
+        Map<String, String> options = new HashMap<>();
+        options.put(IcebergOptions.UNKNOWN_HOST_RETRY_MAX_RETRIES.key(), "1");
+        options.put(IcebergOptions.UNKNOWN_HOST_RETRY_INITIAL_DELAY_MILLIS.key(), "7");
+        FileStoreTable table =
+                createPaimonTable(
+                        rowType,
+                        Collections.emptyList(),
+                        Collections.singletonList("k"),
+                        1,
+                        "avro",
+                        options);
+
+        String commitUser = UUID.randomUUID().toString();
+        TableWriteImpl<?> write = table.newWrite(commitUser);
+        TableCommitImpl commit = table.newCommit(commitUser);
+
+        write.write(GenericRow.of(1, 10));
+        commit.commit(1, write.prepareCommit(false, 1));
+
+        IcebergRestMetadataCommitter committer = disableUnknownHostRetryDelay(commit);
+        AtomicInteger failuresRemaining =
+                armNamespaceFailures(
+                        committer,
+                        Integer.MAX_VALUE,
+                        new RuntimeException(new UnknownHostException("simulated DNS failure")));
+
+        write.write(GenericRow.of(2, 20));
+        write.compact(BinaryRow.EMPTY_ROW, 0, true);
+        commit.commit(2, write.prepareCommit(true, 2));
+
+        assertThat(failuresRemaining.get()).isLessThan(Integer.MAX_VALUE);
+        verify(committer, atLeastOnce()).sleepBeforeUnknownHostRetry(7L);
+        verify(committer, never()).sleepBeforeUnknownHostRetry(14L);
+        assertThat(getIcebergResult()).containsExactly("Record(1, 10)");
+
+        failuresRemaining.set(0);
+
+        write.write(GenericRow.of(3, 30));
+        write.compact(BinaryRow.EMPTY_ROW, 0, true);
+        commit.commit(3, write.prepareCommit(true, 3));
+
+        assertThat(getIcebergResult())
+                .containsExactlyInAnyOrder("Record(1, 10)", "Record(2, 20)", "Record(3, 30)");
+
+        restCatalog.dropTable(TableIdentifier.of("mydb", "t"));
+        write.close();
+        commit.close();
+    }
+
+    @Test
+    public void testNonDnsCatalogFailureStillCrashesCommit() throws Exception {
+        RowType rowType =
+                RowType.of(
+                        new DataType[] {DataTypes.INT(), DataTypes.INT()}, new String[] {"k", "v"});
+        FileStoreTable table =
+                createPaimonTable(
+                        rowType,
+                        Collections.emptyList(),
+                        Collections.singletonList("k"),
+                        1,
+                        "avro",
+                        Collections.emptyMap());
+
+        String commitUser = UUID.randomUUID().toString();
+        TableWriteImpl<?> write = table.newWrite(commitUser);
+        TableCommitImpl commit = table.newCommit(commitUser);
+
+        write.write(GenericRow.of(1, 10));
+        commit.commit(1, write.prepareCommit(false, 1));
+
+        IcebergRestMetadataCommitter committer = liveMetadataCommitter(commit);
+        armNamespaceFailures(committer, 1, new IllegalStateException("simulated catalog failure"));
+
+        write.write(GenericRow.of(2, 20));
+        assertThatThrownBy(() -> commit.commit(2, write.prepareCommit(true, 2)))
+                .hasRootCauseInstanceOf(IllegalStateException.class);
+
+        restCatalog.dropTable(TableIdentifier.of("mydb", "t"));
+        write.close();
+        commit.close();
+    }
+
+    // -------------------------------------------------------------------------------------
+    // CommitStateUnknownException resilience tests (ADPS-878)
+    // -------------------------------------------------------------------------------------
+    //
+    // These tests simulate the Iceberg REST catalog (accessed through DataDog's
+    // lakehouse-gateway) returning an ambiguous response (e.g. HTTP 500/timeout) during
+    // the commit() call. We reflectively swap the live IcebergRestMetadataCommitter's
+    // `restCatalog` field with a Mockito mock that delegates every call to the real
+    // RESTCatalog, except that the very next loadTable() call returns a Table whose
+    // TableOperations.commit() throws CommitStateUnknownException exactly once - either
+    // after actually performing the real commit (the "ambiguous but applied" case) or
+    // without performing it at all (the "ambiguous but failed" case). In neither case does
+    // the job crash: checkBase() on the next commit attempt self-heals on its own, either by
+    // proceeding normally (commit landed) or by dropping and recreating the table (it didn't).
+
+    @Test
+    public void testAmbiguousCommitActuallyAppliedDoesNotCrashJob() throws Exception {
+        RowType rowType =
+                RowType.of(
+                        new DataType[] {DataTypes.INT(), DataTypes.INT()}, new String[] {"k", "v"});
+        FileStoreTable table =
+                createPaimonTable(
+                        rowType,
+                        Collections.emptyList(),
+                        Collections.singletonList("k"),
+                        1,
+                        "avro",
+                        Collections.emptyMap());
+
+        String commitUser = UUID.randomUUID().toString();
+        TableWriteImpl<?> write = table.newWrite(commitUser);
+        TableCommitImpl commit = table.newCommit(commitUser);
+
+        // Round 1: creates the Iceberg table in the REST catalog. This goes through
+        // createTable(), not loadTable(), so our injection (armed below) never touches it.
+        write.write(GenericRow.of(1, 10));
+        write.write(GenericRow.of(2, 20));
+        commit.commit(1, write.prepareCommit(false, 1));
+        assertThat(getIcebergResult()).containsExactlyInAnyOrder("Record(1, 10)", "Record(2, 20)");
+
+        IcebergRestMetadataCommitter committer = liveMetadataCommitter(commit);
+        armAmbiguousCommit(committer, /* actuallyApplied= */ true);
+
+        // Round 2: the REST commit call throws CommitStateUnknownException, but the
+        // injection performs the real commit first, so the write genuinely applied
+        // server-side despite the ambiguous response. commit.commit() must NOT throw and
+        // the data must be visible.
+        write.write(GenericRow.of(1, 11));
+        write.write(GenericRow.of(3, 30));
+        write.compact(BinaryRow.EMPTY_ROW, 0, true);
+        commit.commit(2, write.prepareCommit(true, 2));
+
+        assertThat(getIcebergResult())
+                .containsExactlyInAnyOrder("Record(1, 11)", "Record(2, 20)", "Record(3, 30)");
+
+        Table icebergTable = restCatalog.loadTable(TableIdentifier.of("mydb", "t"));
+        int snapshotCountAfterAmbiguousCommit =
+                ImmutableList.copyOf(icebergTable.snapshots()).size();
+
+        // Round 3: a subsequent, un-instrumented commit must succeed normally, proving
+        // checkBase() saw no drift from round 2 and updatesForIncorrectBase() (drop +
+        // recreate the whole table) was never triggered.
+        write.write(GenericRow.of(2, 21));
+        write.compact(BinaryRow.EMPTY_ROW, 0, true);
+        commit.commit(3, write.prepareCommit(true, 3));
+
+        assertThat(getIcebergResult())
+                .containsExactlyInAnyOrder("Record(1, 11)", "Record(2, 21)", "Record(3, 30)");
+
+        icebergTable = restCatalog.loadTable(TableIdentifier.of("mydb", "t"));
+        // The table was never dropped and recreated: snapshot history accumulated across
+        // all 3 rounds instead of being reset to a single snapshot.
+        assertThat(ImmutableList.copyOf(icebergTable.snapshots()).size())
+                .isGreaterThan(snapshotCountAfterAmbiguousCommit);
+
+        write.close();
+        commit.close();
+    }
+
+    @Test
+    public void testAmbiguousCommitActuallyFailedSelfHealsWithoutCrashing() throws Exception {
+        RowType rowType =
+                RowType.of(
+                        new DataType[] {DataTypes.INT(), DataTypes.INT()}, new String[] {"k", "v"});
+        FileStoreTable table =
+                createPaimonTable(
+                        rowType,
+                        Collections.emptyList(),
+                        Collections.singletonList("k"),
+                        1,
+                        "avro",
+                        Collections.emptyMap());
+
+        String commitUser = UUID.randomUUID().toString();
+        TableWriteImpl<?> write = table.newWrite(commitUser);
+        TableCommitImpl commit = table.newCommit(commitUser);
+
+        // Round 1: creates the Iceberg table in the REST catalog.
+        write.write(GenericRow.of(1, 10));
+        write.write(GenericRow.of(2, 20));
+        commit.commit(1, write.prepareCommit(false, 1));
+        assertThat(getIcebergResult()).containsExactlyInAnyOrder("Record(1, 10)", "Record(2, 20)");
+
+        IcebergRestMetadataCommitter committer = liveMetadataCommitter(commit);
+        armAmbiguousCommit(committer, /* actuallyApplied= */ false);
+
+        // Round 2: the REST commit call throws CommitStateUnknownException and the write
+        // never reached the server. commit.commit() must NOT throw - we don't crash the job
+        // over an ambiguous response we can't resolve here.
+        write.write(GenericRow.of(1, 11));
+        write.write(GenericRow.of(3, 30));
+        write.compact(BinaryRow.EMPTY_ROW, 0, true);
+        commit.commit(2, write.prepareCommit(true, 2));
+
+        // The Iceberg mirror is stale until the next commit self-heals it: the commit never
+        // reached the REST catalog, so it still only reflects round 1.
+        Table icebergTable = restCatalog.loadTable(TableIdentifier.of("mydb", "t"));
+        assertThat(ImmutableList.copyOf(icebergTable.snapshots()).size()).isEqualTo(1);
+
+        // Round 3: a subsequent, un-instrumented commit must succeed and self-heal the drift
+        // left by round 2, via checkBase() detecting the gap and dropping/recreating the table
+        // with a single snapshot that reflects the full, currently-live file set - including
+        // round 2's writes, which Paimon's own core commit already durably applied regardless
+        // of the Iceberg mirror having missed it.
+        write.write(GenericRow.of(2, 21));
+        write.compact(BinaryRow.EMPTY_ROW, 0, true);
+        commit.commit(3, write.prepareCommit(true, 3));
+
+        assertThat(getIcebergResult())
+                .containsExactlyInAnyOrder("Record(1, 11)", "Record(2, 21)", "Record(3, 30)");
+
+        write.close();
+        commit.close();
+    }
+
+    @Test
+    @Timeout(30)
+    public void testLagFollowsTheRealUpdatePostRatherThanTheOuterCommit() throws Exception {
+        Map<String, String> environment = new HashMap<>(System.getenv());
+        TableIdentifier id = TableIdentifier.of("mydb", "iceberg_alias");
+        try (UpdateRelay relay =
+                new UpdateRelay(restCatalog.properties().get(CatalogProperties.URI), id.name())) {
+            CommonTestUtils.setEnv(
+                    Collections.singletonMap(
+                            "DD_RCII_COMMIT_LAG_REPORTER", RecordingLagReporter.class.getName()),
+                    false);
+            RowType rowType =
+                    RowType.of(
+                            new DataType[] {DataTypes.INT(), DataTypes.INT()},
+                            new String[] {"k", "v"});
+            FileStoreTable table =
+                    createPaimonTable(
+                            rowType,
+                            Collections.emptyList(),
+                            Collections.singletonList("k"),
+                            1,
+                            "avro",
+                            Map.of(
+                                    IcebergOptions.METASTORE_TABLE.key(),
+                                    id.name(),
+                                    IcebergOptions.REST_CONFIG_PREFIX + CatalogProperties.URI,
+                                    relay.uri(),
+                                    IcebergOptions.REST_CONFIG_PREFIX + "header.X-Test-Catalog",
+                                    "configured"));
+            String commitUser = UUID.randomUUID().toString();
+            long historicalMin = 1_780_000_000_321L;
+            long lostResponseMin = historicalMin + 600_123L;
+            long currentMin = lostResponseMin + 60_017L;
+            try (TableWriteImpl<?> write = table.newWrite(commitUser);
+                    TableCommitImpl commit = table.newCommit(commitUser).ignoreEmptyCommit(true)) {
+                relay.begin(Reply.PASS);
+                write.write(GenericRow.of(1, 10));
+                write.write(GenericRow.of(2, 20));
+                commit.commit(lagManifest(1, historicalMin, write.prepareCommit(false, 1)));
+                relay.assertResults(historicalMin, true);
+
+                // A failed POST stays failed even though the outer Paimon commit returns normally.
+                relay.begin(Reply.LOSE_SUCCESS);
+                write.write(GenericRow.of(3, 30));
+                commit.commit(lagManifest(2, lostResponseMin, write.prepareCommit(false, 2)));
+                relay.assertResults(lostResponseMin, false);
+                assertThat(restCatalog.loadTable(id).currentSnapshot().snapshotId()).isEqualTo(2L);
+
+                // An older input file and current (including overwritten) inputs compact in the
+                // same interval. Both phases must use the current interval minimum.
+                relay.begin(Reply.PASS);
+                write.write(GenericRow.of(1, 11));
+                write.write(GenericRow.of(1, 12));
+                write.compact(BinaryRow.EMPTY_ROW, 0, true);
+                ManifestCommittable combined =
+                        lagManifest(3, currentMin, write.prepareCommit(true, 3));
+                commit.commit(combined);
+                relay.assertResults(currentMin, true, true);
+                assertThat(table.snapshotManager().latestSnapshot().commitKind())
+                        .isEqualTo(CommitKind.COMPACT);
+                assertThat(restCatalog.loadTable(id).currentSnapshot().snapshotId())
+                        .isEqualTo(table.snapshotManager().latestSnapshot().id());
+
+                // A replay of the same candidate hits the existing local-JSON fast path. An
+                // empty manifest with a stamp also must not create a metric-only request.
+                relay.begin(Reply.PASS);
+                assertThat(commit.filterAndCommitMultiple(Collections.singletonList(combined)))
+                        .isZero();
+                commit.commit(lagManifest(4, currentMin - 1, Collections.emptyList()));
+                assertThat(relay.posts).isEmpty();
+                assertThat(RecordingLagReporter.SAMPLES).isEmpty();
+
+                // An actual update from a legacy/no-input-property manifest is still committed,
+                // without borrowing an earlier point or adding a zero sample.
+                relay.begin(Reply.PASS);
+                write.write(GenericRow.of(4, 40));
+                commit.commit(5, write.prepareCommit(false, 5));
+                assertThat(relay.posts).hasSize(1);
+                assertThat(RecordingLagReporter.SAMPLES).isEmpty();
+                org.apache.iceberg.Snapshot lastGood = restCatalog.loadTable(id).currentSnapshot();
+                assertThat(lastGood.summary()).doesNotContainKey(INPUT_MIN);
+
+                // This interval accepts no new records. The file pending from the legacy
+                // interval still compacts and updates Iceberg, but contributes no input time.
+                relay.begin(Reply.PASS);
+                write.compact(BinaryRow.EMPTY_ROW, 0, true);
+                commit.commit(6, write.prepareCommit(true, 6));
+                assertThat(relay.posts).hasSize(1);
+                assertThat(RecordingLagReporter.SAMPLES).isEmpty();
+                assertThat(table.snapshotManager().latestSnapshot().commitKind())
+                        .isEqualTo(CommitKind.COMPACT);
+                long lastGoodSnapshotId = restCatalog.loadTable(id).currentSnapshot().snapshotId();
+                assertThat(lastGoodSnapshotId)
+                        .isEqualTo(table.snapshotManager().latestSnapshot().id());
+
+                relay.begin(Reply.CONFLICT);
+                long rejectedMin = currentMin + 1;
+                write.write(GenericRow.of(5, 50));
+                commit.commit(lagManifest(7, rejectedMin, write.prepareCommit(false, 7)));
+                relay.assertResults(rejectedMin, false);
+                assertThat(table.snapshotManager().latestSnapshot().commitIdentifier())
+                        .isEqualTo(7L);
+                assertThat(restCatalog.loadTable(id).currentSnapshot().snapshotId())
+                        .isEqualTo(lastGoodSnapshotId);
+            }
+        } finally {
+            CommonTestUtils.setEnv(environment);
+            RecordingLagReporter.SAMPLES.clear();
+        }
+    }
+
+    private static ManifestCommittable lagManifest(
+            long commitId, long minimum, List<CommitMessage> messages) {
+        ManifestCommittable manifest = new ManifestCommittable(commitId);
+        messages.forEach(manifest::addFileCommittable);
+        manifest.addProperty(INPUT_MIN, Long.toString(minimum));
+        return manifest;
+    }
+
+    /** Implements the same job-side interface used by the real Paimon REST committer. */
+    public static final class RecordingLagReporter implements ObjLongConsumer<Boolean> {
+        private static final List<LagSample> SAMPLES = new CopyOnWriteArrayList<>();
+
+        private final String table;
+
+        public RecordingLagReporter(String namespace, String physicalTable) {
+            this.table = namespace + "." + physicalTable;
+        }
+
+        @Override
+        public void accept(Boolean succeeded, long lag) {
+            SAMPLES.add(new LagSample(table, succeeded, lag));
+            if (!succeeded) {
+                throw new IllegalStateException("Metrics backend unavailable");
+            }
+        }
+    }
+
+    private static final class LagSample {
+        private final String table;
+        private final boolean succeeded;
+        private final long lag;
+
+        private LagSample(String table, boolean succeeded, long lag) {
+            this.table = table;
+            this.succeeded = succeeded;
+            this.lag = lag;
+        }
+    }
+
+    private enum Reply {
+        PASS,
+        LOSE_SUCCESS,
+        CONFLICT
+    }
+
+    private static final class UpdatePost {
+        private final int samplesBeforeResponse;
+        private final long beforeResponse;
+        private final String catalogHeader;
+
+        private UpdatePost(HttpExchange exchange) {
+            this.catalogHeader = exchange.getRequestHeaders().getFirst("X-Test-Catalog");
+            this.samplesBeforeResponse = RecordingLagReporter.SAMPLES.size();
+            this.beforeResponse = System.currentTimeMillis();
+        }
+    }
+
+    /** Loops the real HTTP client through the existing Hadoop-backed REST server. */
+    private static final class UpdateRelay implements AutoCloseable {
+        private final HttpServer server;
+        private final URI upstreamUri;
+        private final String updatePathSuffix;
+        private final List<UpdatePost> posts = new CopyOnWriteArrayList<>();
+        private volatile Reply reply = Reply.PASS;
+
+        private UpdateRelay(String upstreamUri, String tableName) throws IOException {
+            this.upstreamUri = URI.create(upstreamUri);
+            this.updatePathSuffix = "/tables/" + tableName;
+            server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+            server.createContext("/", this::handle);
+            server.start();
+        }
+
+        private String uri() {
+            return "http://127.0.0.1:" + server.getAddress().getPort();
+        }
+
+        private void begin(Reply newReply) {
+            posts.clear();
+            RecordingLagReporter.SAMPLES.clear();
+            reply = newReply;
+        }
+
+        private void assertResults(long inputMin, boolean... expected) {
+            long afterCommit = System.currentTimeMillis();
+            List<LagSample> samples = RecordingLagReporter.SAMPLES;
+            assertThat(posts).hasSize(expected.length);
+            assertThat(samples).hasSize(expected.length);
+            for (int index = 0; index < expected.length; index++) {
+                UpdatePost post = posts.get(index);
+                LagSample sample = samples.get(index);
+                assertThat(post.catalogHeader).isEqualTo("configured");
+                assertThat(post.samplesBeforeResponse).isEqualTo(index);
+                assertThat(sample.table).isEqualTo("mydb.t");
+                assertThat(sample.succeeded).isEqualTo(expected[index]);
+                assertThat(sample.lag + inputMin).isBetween(post.beforeResponse, afterCommit);
+            }
+        }
+
+        private void handle(HttpExchange exchange) throws IOException {
+            HttpURLConnection upstream = null;
+            try {
+                String method = exchange.getRequestMethod();
+                boolean update =
+                        method.equals("POST")
+                                && exchange.getRequestURI().getPath().endsWith(updatePathSuffix);
+                Reply currentReply = reply;
+                if (update && currentReply == Reply.CONFLICT) {
+                    posts.add(new UpdatePost(exchange));
+                    sendError(exchange, 409, "CommitFailedException");
+                    return;
+                }
+                byte[] body = ByteStreams.toByteArray(exchange.getRequestBody());
+                upstream =
+                        (HttpURLConnection)
+                                upstreamUri
+                                        .resolve(exchange.getRequestURI())
+                                        .toURL()
+                                        .openConnection();
+                upstream.setConnectTimeout(5000);
+                upstream.setReadTimeout(5000);
+                upstream.setRequestMethod(method);
+                if (body.length > 0) {
+                    upstream.setDoOutput(true);
+                    upstream.setRequestProperty(
+                            "Content-Type", exchange.getRequestHeaders().getFirst("Content-Type"));
+                    try (OutputStream output = upstream.getOutputStream()) {
+                        output.write(body);
+                    }
+                }
+                int status = upstream.getResponseCode();
+                if (update) {
+                    posts.add(new UpdatePost(exchange));
+                    if (currentReply == Reply.LOSE_SUCCESS && status == 200) {
+                        sendError(exchange, 500, "ServiceFailureException");
+                        return;
+                    }
+                }
+                String contentType = upstream.getContentType();
+                if (contentType != null) {
+                    exchange.getResponseHeaders().set("Content-Type", contentType);
+                }
+                if (method.equals("HEAD") || status == 204) {
+                    exchange.sendResponseHeaders(status, -1);
+                } else {
+                    try (InputStream response =
+                            status >= 400 ? upstream.getErrorStream() : upstream.getInputStream()) {
+                        exchange.sendResponseHeaders(status, response == null ? -1 : 0);
+                        if (response != null) {
+                            ByteStreams.copy(response, exchange.getResponseBody());
+                        }
+                    }
+                }
+            } finally {
+                if (upstream != null) {
+                    upstream.disconnect();
+                }
+                exchange.close();
+            }
+        }
+
+        private static void sendError(HttpExchange exchange, int code, String type)
+                throws IOException {
+            byte[] body =
+                    ("{\"error\":{\"code\":"
+                                    + code
+                                    + ",\"type\":\""
+                                    + type
+                                    + "\",\"message\":\"fixture response\"}}")
+                            .getBytes(StandardCharsets.UTF_8);
+            exchange.getResponseHeaders().set("Content-Type", "application/json");
+            exchange.sendResponseHeaders(code, body.length);
+            exchange.getResponseBody().write(body);
+        }
+
+        @Override
+        public void close() {
+            server.stop(0);
+        }
+    }
+
+    /**
+     * Reflectively reaches into the {@link TableCommitImpl} to obtain the live {@link
+     * IcebergRestMetadataCommitter} instance that will be reused for every subsequent {@code
+     * commit.commit(...)} call in the same write session.
+     */
+    private IcebergRestMetadataCommitter liveMetadataCommitter(TableCommitImpl commit)
+            throws Exception {
+        Field commitField = TableCommitImpl.class.getDeclaredField("commit");
+        commitField.setAccessible(true);
+        Object fileStoreCommit = commitField.get(commit);
+
+        Field callbacksField = fileStoreCommit.getClass().getDeclaredField("commitCallbacks");
+        callbacksField.setAccessible(true);
+        List<?> callbacks = (List<?>) callbacksField.get(fileStoreCommit);
+
+        for (Object callback : callbacks) {
+            if (callback instanceof IcebergCommitCallback) {
+                Field metadataCommitterField =
+                        IcebergCommitCallback.class.getDeclaredField("metadataCommitter");
+                metadataCommitterField.setAccessible(true);
+                return (IcebergRestMetadataCommitter) metadataCommitterField.get(callback);
+            }
+        }
+        throw new IllegalStateException("IcebergCommitCallback not found among commit callbacks");
+    }
+
+    private IcebergRestMetadataCommitter disableUnknownHostRetryDelay(TableCommitImpl commit)
+            throws Exception {
+        IcebergRestMetadataCommitter committer = spy(liveMetadataCommitter(commit));
+        doNothing().when(committer).sleepBeforeUnknownHostRetry(anyLong());
+
+        Field commitField = TableCommitImpl.class.getDeclaredField("commit");
+        commitField.setAccessible(true);
+        Object fileStoreCommit = commitField.get(commit);
+
+        Field callbacksField = fileStoreCommit.getClass().getDeclaredField("commitCallbacks");
+        callbacksField.setAccessible(true);
+        List<?> callbacks = (List<?>) callbacksField.get(fileStoreCommit);
+
+        for (Object callback : callbacks) {
+            if (callback instanceof IcebergCommitCallback) {
+                Field metadataCommitterField =
+                        IcebergCommitCallback.class.getDeclaredField("metadataCommitter");
+                metadataCommitterField.setAccessible(true);
+                metadataCommitterField.set(callback, committer);
+                return committer;
+            }
+        }
+        throw new IllegalStateException("IcebergCommitCallback not found among commit callbacks");
+    }
+
+    private AtomicInteger armNamespaceFailures(
+            IcebergRestMetadataCommitter committer, int failures, RuntimeException failure)
+            throws Exception {
+        Field restCatalogField = IcebergRestMetadataCommitter.class.getDeclaredField("restCatalog");
+        restCatalogField.setAccessible(true);
+        RESTCatalog realCatalog = (RESTCatalog) restCatalogField.get(committer);
+
+        AtomicInteger failuresRemaining = new AtomicInteger(failures);
+        RESTCatalog catalogMock = mock(RESTCatalog.class, delegatesTo(realCatalog));
+        doAnswer(
+                        invocation -> {
+                            int remaining =
+                                    failuresRemaining.getAndUpdate(
+                                            value -> value > 0 ? value - 1 : 0);
+                            if (remaining > 0) {
+                                throw failure;
+                            }
+                            return realCatalog.namespaceExists(invocation.getArgument(0));
+                        })
+                .when(catalogMock)
+                .namespaceExists(any());
+        restCatalogField.set(committer, catalogMock);
+        return failuresRemaining;
+    }
+
+    /**
+     * Replaces {@code committer}'s {@code restCatalog} field with a mock that delegates every call
+     * to the real REST catalog, except that the very next {@code loadTable()} call returns a {@link
+     * Table} whose {@link TableOperations#commit} throws {@link CommitStateUnknownException}
+     * exactly once, simulating an ambiguous response (e.g. HTTP 500/timeout from the
+     * lakehouse-gateway).
+     *
+     * @param actuallyApplied if true, the real commit is performed before throwing (the commit
+     *     genuinely succeeded server-side despite the ambiguous response); if false, the real
+     *     commit is never attempted (the write never reached / was rejected by the server).
+     */
+    private void armAmbiguousCommit(IcebergRestMetadataCommitter committer, boolean actuallyApplied)
+            throws Exception {
+        Field restCatalogField = IcebergRestMetadataCommitter.class.getDeclaredField("restCatalog");
+        restCatalogField.setAccessible(true);
+        RESTCatalog realCatalog = (RESTCatalog) restCatalogField.get(committer);
+
+        AtomicBoolean armed = new AtomicBoolean(true);
+        RESTCatalog catalogMock = mock(RESTCatalog.class, delegatesTo(realCatalog));
+        doAnswer(
+                        invocation -> {
+                            TableIdentifier id = invocation.getArgument(0);
+                            Table real = realCatalog.loadTable(id);
+                            if (armed.compareAndSet(true, false)) {
+                                TableOperations realOps = ((BaseTable) real).operations();
+                                TableOperations opsMock =
+                                        mock(TableOperations.class, delegatesTo(realOps));
+                                doAnswer(
+                                                commitInvocation -> {
+                                                    if (actuallyApplied) {
+                                                        TableMetadata base =
+                                                                commitInvocation.getArgument(0);
+                                                        TableMetadata updated =
+                                                                commitInvocation.getArgument(1);
+                                                        realOps.commit(base, updated);
+                                                    }
+                                                    throw new CommitStateUnknownException(
+                                                            new RuntimeException(
+                                                                    "Simulated ambiguous REST response "
+                                                                            + "(e.g. lakehouse-gateway 500/timeout)"));
+                                                })
+                                        .when(opsMock)
+                                        .commit(any(), any());
+
+                                Field opsField = BaseTable.class.getDeclaredField("ops");
+                                opsField.setAccessible(true);
+                                opsField.set(real, opsMock);
+                            }
+                            return real;
+                        })
+                .when(catalogMock)
+                .loadTable(any());
+
+        restCatalogField.set(committer, catalogMock);
+    }
+
     private static class TestRecord {
         private final BinaryRow partition;
         private final GenericRow record;
@@ -1028,7 +1923,9 @@ public class IcebergRestMetadataCommitterTest {
         // rest-catalog options
         options.set(
                 IcebergOptions.REST_CONFIG_PREFIX + CatalogProperties.URI,
-                restCatalog.properties().get(CatalogProperties.URI));
+                customOptions.getOrDefault(
+                        IcebergOptions.REST_CONFIG_PREFIX + CatalogProperties.URI,
+                        restCatalog.properties().get(CatalogProperties.URI)));
         options.set(
                 IcebergOptions.REST_CONFIG_PREFIX + CatalogProperties.WAREHOUSE_LOCATION,
                 restCatalog.properties().get(CatalogProperties.WAREHOUSE_LOCATION));

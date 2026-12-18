@@ -39,7 +39,9 @@ import org.apache.paimon.iceberg.manifest.IcebergManifestFile;
 import org.apache.paimon.iceberg.manifest.IcebergManifestFileMeta;
 import org.apache.paimon.iceberg.manifest.IcebergManifestList;
 import org.apache.paimon.iceberg.metadata.IcebergMetadata;
+import org.apache.paimon.iceberg.metadata.IcebergPartitionField;
 import org.apache.paimon.iceberg.metadata.IcebergRef;
+import org.apache.paimon.iceberg.metadata.IcebergSchema;
 import org.apache.paimon.options.MemorySize;
 import org.apache.paimon.options.Options;
 import org.apache.paimon.schema.Schema;
@@ -55,6 +57,9 @@ import org.apache.paimon.types.DataTypeRoot;
 import org.apache.paimon.types.DataTypes;
 import org.apache.paimon.types.RowKind;
 import org.apache.paimon.types.RowType;
+import org.apache.paimon.utils.JsonSerdeUtil;
+
+import org.apache.paimon.shade.jackson2.com.fasterxml.jackson.core.type.TypeReference;
 
 import org.apache.avro.Schema.Field;
 import org.apache.avro.Schema.Type;
@@ -64,6 +69,8 @@ import org.apache.avro.generic.GenericData;
 import org.apache.avro.generic.GenericDatumReader;
 import org.apache.avro.generic.GenericRecord;
 import org.apache.hadoop.conf.Configuration;
+import org.apache.iceberg.ManifestFiles;
+import org.apache.iceberg.SchemaParser;
 import org.apache.iceberg.catalog.TableIdentifier;
 import org.apache.iceberg.data.IcebergGenerics;
 import org.apache.iceberg.data.Record;
@@ -82,6 +89,7 @@ import java.time.LocalDateTime;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
+import java.util.Comparator;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.LinkedHashMap;
@@ -492,6 +500,65 @@ public class IcebergCompatibilityTest {
 
         write.close();
         commit.close();
+    }
+
+    @Test
+    public void testManifestHeaderSchemaFollowsSchemaChange() throws Exception {
+        RowType rowType =
+                RowType.of(
+                        new DataType[] {DataTypes.INT(), DataTypes.INT()}, new String[] {"k", "v"});
+        FileStoreTable table =
+                createPaimonTable(
+                        rowType, Collections.emptyList(), Collections.singletonList("k"), 1);
+
+        String commitUser = UUID.randomUUID().toString();
+        TableWriteImpl<?> write = table.newWrite(commitUser);
+        // the same commit, hence the same commit callback, serves both commits
+        TableCommitImpl commit = table.newCommit(commitUser);
+
+        write.write(GenericRow.of(1, 10));
+        write.compact(BinaryRow.EMPTY_ROW, 0, true);
+        commit.commit(1, write.prepareCommit(true, 1));
+        assertThat(newestManifestHeaderSchemaId()).isEqualTo(0);
+
+        SchemaManager schemaManager = new SchemaManager(table.fileIO(), table.location());
+        schemaManager.commitChanges(SchemaChange.addColumn("v2", DataTypes.STRING()));
+        write.close();
+        write = table.copyWithLatestSchema().newWrite(commitUser);
+
+        write.write(GenericRow.of(2, 20, BinaryString.fromString("two")));
+        write.compact(BinaryRow.EMPTY_ROW, 0, true);
+        commit.commit(2, write.prepareCommit(true, 2));
+
+        long snapshotId = table.snapshotManager().latestSnapshotId();
+        IcebergMetadata metadata =
+                IcebergMetadata.fromPath(
+                        table.fileIO(),
+                        new Path(table.location(), "metadata/v" + snapshotId + ".metadata.json"));
+        assertThat(metadata.currentSchemaId()).isEqualTo(1);
+        assertThat(newestManifestHeaderSchemaId()).isEqualTo(metadata.currentSchemaId());
+        assertThat(getIcebergResult())
+                .containsExactlyInAnyOrder("Record(1, 10, null)", "Record(2, 20, two)");
+
+        write.close();
+        commit.close();
+    }
+
+    private int newestManifestHeaderSchemaId() throws Exception {
+        org.apache.iceberg.Table icebergTable = getIcebergTable();
+        // the manifest written for the current snapshot has the highest sequence number
+        org.apache.iceberg.ManifestFile newest =
+                icebergTable.currentSnapshot().allManifests(icebergTable.io()).stream()
+                        .max(
+                                Comparator.comparingLong(
+                                        org.apache.iceberg.ManifestFile::sequenceNumber))
+                        .get();
+        try (DataFileReader<GenericRecord> reader =
+                new DataFileReader<>(
+                        new SeekableFileInput(new File(newest.path())),
+                        new GenericDatumReader<>())) {
+            return Integer.parseInt(reader.getMetaString("schema-id"));
+        }
     }
 
     @Test
@@ -1598,6 +1665,51 @@ public class IcebergCompatibilityTest {
 
         String manifestPath =
                 icebergTable.currentSnapshot().allManifests(icebergTable.io()).get(0).path();
+        try (DataFileReader<GenericRecord> dataFileReader =
+                new DataFileReader<>(
+                        new SeekableFileInput(new File(manifestPath)),
+                        new GenericDatumReader<>())) {
+            assertThat(dataFileReader.getMetaKeys())
+                    .contains(
+                            "schema",
+                            "schema-id",
+                            "partition-spec",
+                            "partition-spec-id",
+                            "format-version",
+                            "content");
+            IcebergSchema expectedSchema = IcebergSchema.create(table.schema());
+            assertThat(SchemaParser.fromJson(dataFileReader.getMetaString("schema")).asStruct())
+                    .isEqualTo(icebergTable.schema().asStruct());
+            assertThat(
+                            JsonSerdeUtil.fromJson(
+                                    dataFileReader.getMetaString("schema"), IcebergSchema.class))
+                    .isEqualTo(expectedSchema);
+            assertThat(dataFileReader.getMetaString("schema-id"))
+                    .isEqualTo(String.valueOf(expectedSchema.schemaId()));
+
+            List<IcebergPartitionField> partitionFields =
+                    JsonSerdeUtil.fromJson(
+                            dataFileReader.getMetaString("partition-spec"),
+                            new TypeReference<List<IcebergPartitionField>>() {});
+            assertThat(partitionFields)
+                    .extracting(IcebergPartitionField::name)
+                    .containsExactly("country", "day");
+            assertThat(partitionFields)
+                    .extracting(IcebergPartitionField::fieldId)
+                    .containsExactly(1000, 1001);
+            assertThat(dataFileReader.getMetaString("partition-spec-id")).isEqualTo("0");
+            assertThat(dataFileReader.getMetaString("format-version")).isEqualTo("2");
+            assertThat(dataFileReader.getMetaString("content")).isEqualTo("data");
+        }
+
+        // Resolve the partition spec from the physical header, without an external spec map.
+        try (CloseableIterable<org.apache.iceberg.DataFile> files =
+                ManifestFiles.read(
+                        icebergTable.currentSnapshot().allManifests(icebergTable.io()).get(0),
+                        icebergTable.io())) {
+            assertThat(files).isNotEmpty();
+        }
+
         Map<String, Integer> manifestFieldIdsMap = parseAvroSchemaFieldIds(manifestPath);
         assertThat(manifestFieldIdsMap)
                 .hasSize(28)

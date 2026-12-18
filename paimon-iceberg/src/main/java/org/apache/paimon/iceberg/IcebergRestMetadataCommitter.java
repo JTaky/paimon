@@ -30,6 +30,7 @@ import org.apache.paimon.utils.Preconditions;
 
 import org.apache.hadoop.conf.Configuration;
 import org.apache.iceberg.BaseTable;
+import org.apache.iceberg.CatalogProperties;
 import org.apache.iceberg.CatalogUtil;
 import org.apache.iceberg.MetadataUpdate;
 import org.apache.iceberg.PartitionField;
@@ -40,10 +41,13 @@ import org.apache.iceberg.SnapshotRef;
 import org.apache.iceberg.Table;
 import org.apache.iceberg.TableMetadata;
 import org.apache.iceberg.TableMetadataParser;
+import org.apache.iceberg.TableOperations;
 import org.apache.iceberg.catalog.Catalog;
 import org.apache.iceberg.catalog.Namespace;
 import org.apache.iceberg.catalog.TableIdentifier;
 import org.apache.iceberg.exceptions.AlreadyExistsException;
+import org.apache.iceberg.exceptions.CommitFailedException;
+import org.apache.iceberg.exceptions.CommitStateUnknownException;
 import org.apache.iceberg.rest.RESTCatalog;
 import org.apache.iceberg.types.Types;
 import org.apache.iceberg.types.Types.NestedField;
@@ -52,6 +56,7 @@ import org.slf4j.LoggerFactory;
 
 import javax.annotation.Nullable;
 
+import java.net.UnknownHostException;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.HashSet;
@@ -64,6 +69,7 @@ import java.util.stream.Collectors;
 import static org.apache.iceberg.CatalogUtil.ICEBERG_CATALOG_TYPE;
 import static org.apache.iceberg.TableProperties.METADATA_DELETE_AFTER_COMMIT_ENABLED;
 import static org.apache.iceberg.TableProperties.METADATA_PREVIOUS_VERSIONS_MAX;
+import static org.apache.iceberg.TableProperties.RESERVED_PROPERTIES;
 
 /**
  * commit Iceberg metadata to Iceberg's rest catalog, so the table can be visited by Iceberg's rest
@@ -76,15 +82,29 @@ public class IcebergRestMetadataCommitter implements IcebergMetadataCommitter {
     private static final String REST_CATALOG_NAME = "rest-catalog";
 
     private final RESTCatalog restCatalog;
+    @Nullable private final RciiRestCommitObserver observer;
     private final String icebergDatabaseName;
     private final TableIdentifier icebergTableIdentifier;
     private final IcebergOptions icebergOptions;
+    private final int unknownHostMaxRetries;
+    private final long unknownHostInitialRetryDelayMillis;
 
     private Table icebergTable;
 
     public IcebergRestMetadataCommitter(FileStoreTable table) {
         Options options = new Options(table.options());
         icebergOptions = new IcebergOptions(options);
+        unknownHostMaxRetries = options.get(IcebergOptions.UNKNOWN_HOST_RETRY_MAX_RETRIES);
+        unknownHostInitialRetryDelayMillis =
+                options.get(IcebergOptions.UNKNOWN_HOST_RETRY_INITIAL_DELAY_MILLIS);
+        Preconditions.checkArgument(
+                unknownHostMaxRetries >= 0,
+                "%s must be non-negative",
+                IcebergOptions.UNKNOWN_HOST_RETRY_MAX_RETRIES.key());
+        Preconditions.checkArgument(
+                unknownHostInitialRetryDelayMillis >= 0,
+                "%s must be non-negative",
+                IcebergOptions.UNKNOWN_HOST_RETRY_INITIAL_DELAY_MILLIS.key());
 
         Identifier identifier = Preconditions.checkNotNull(table.catalogEnvironment().identifier());
         String icebergDatabase = options.get(IcebergOptions.METASTORE_DATABASE);
@@ -101,6 +121,7 @@ public class IcebergRestMetadataCommitter implements IcebergMetadataCommitter {
                 TableIdentifier.of(Namespace.of(icebergDatabaseName), icebergTableName);
 
         Map<String, String> restConfigs = icebergOptions.icebergRestConfig();
+        this.observer = RciiRestCommitObserver.create(identifier);
 
         try {
             Configuration hadoopConf = new Configuration();
@@ -108,7 +129,9 @@ public class IcebergRestMetadataCommitter implements IcebergMetadataCommitter {
 
             this.restCatalog = initRestCatalog(restConfigs, hadoopConf);
         } catch (Exception e) {
-            throw new RuntimeException("Fail to initialize iceberg rest catalog.", e);
+            throw new RuntimeException(
+                    "Fail to initialize iceberg rest catalog for table: " + icebergTableIdentifier,
+                    e);
         }
     }
 
@@ -125,11 +148,60 @@ public class IcebergRestMetadataCommitter implements IcebergMetadataCommitter {
     @Override
     public void commitMetadata(
             IcebergMetadata newIcebergMetadata, @Nullable IcebergMetadata baseIcebergMetadata) {
-        try {
-            commitMetadataImpl(newIcebergMetadata, baseIcebergMetadata);
-        } catch (Exception e) {
-            throw new RuntimeException(e);
+        for (int retry = 0; ; retry++) {
+            try {
+                commitMetadataImpl(newIcebergMetadata, baseIcebergMetadata);
+                return;
+            } catch (Exception e) {
+                if (!hasUnknownHostCause(e)) {
+                    throw new RuntimeException(
+                            "Fail to commit iceberg metadata for table: " + icebergTableIdentifier,
+                            e);
+                }
+
+                if (retry == unknownHostMaxRetries) {
+                    LOG.warn(
+                            "Iceberg REST catalog DNS lookup failed after {} retries for table {}; "
+                                    + "skipping this mirror update so the next commit can self-heal.",
+                            unknownHostMaxRetries,
+                            icebergTableIdentifier,
+                            e);
+                    return;
+                }
+
+                long delayMillis = unknownHostInitialRetryDelayMillis << retry;
+                LOG.warn(
+                        "Iceberg REST catalog DNS lookup failed for table {}; retrying in {} ms "
+                                + "({}/{}).",
+                        icebergTableIdentifier,
+                        delayMillis,
+                        retry + 1,
+                        unknownHostMaxRetries,
+                        e);
+                try {
+                    sleepBeforeUnknownHostRetry(delayMillis);
+                } catch (InterruptedException interrupted) {
+                    Thread.currentThread().interrupt();
+                    throw new RuntimeException(
+                            "Interrupted while retrying iceberg metadata commit for table: "
+                                    + icebergTableIdentifier,
+                            interrupted);
+                }
+            }
         }
+    }
+
+    void sleepBeforeUnknownHostRetry(long delayMillis) throws InterruptedException {
+        Thread.sleep(delayMillis);
+    }
+
+    private static boolean hasUnknownHostCause(Throwable failure) {
+        for (Throwable cause = failure; cause != null; cause = cause.getCause()) {
+            if (cause instanceof UnknownHostException) {
+                return true;
+            }
+        }
+        return false;
     }
 
     private void commitMetadataImpl(
@@ -200,11 +272,51 @@ public class IcebergRestMetadataCommitter implements IcebergMetadataCommitter {
         }
 
         try {
-            ((BaseTable) icebergTable)
-                    .operations()
-                    .commit(((BaseTable) icebergTable).operations().current(), updatedForCommit);
+            TableOperations operations = ((BaseTable) icebergTable).operations();
+            TableMetadata base = operations.current();
+            if (observer == null) {
+                operations.commit(base, updatedForCommit);
+            } else {
+                observer.commit(operations, base, updatedForCommit, newMetadata.currentSnapshot());
+            }
+        } catch (CommitStateUnknownException e) {
+            // The REST catalog returned an ambiguous response (e.g. HTTP 500/502/504) and we
+            // cannot tell from the exception alone whether the commit was actually applied.
+            // Whether or not it landed, the next commit attempt reloads the table fresh from the
+            // REST catalog and runs checkBase() against that live state: if this commit landed,
+            // the base matches and the next commit proceeds normally; if it didn't, checkBase()
+            // detects the drift and updatesForIncorrectBase() drops and recreates the table with
+            // a single snapshot that reflects the current live file set. Either way this
+            // self-heals on its own, so there's nothing to gain by crashing the job over it here.
+            LOG.warn(
+                    "Commit to rest catalog returned an ambiguous response for snapshot {}; "
+                            + "not crashing the job, the next commit attempt will self-heal via "
+                            + "checkBase().",
+                    updatedForCommit.currentSnapshot() == null
+                            ? null
+                            : updatedForCommit.currentSnapshot().snapshotId(),
+                    e);
+        } catch (CommitFailedException e) {
+            // The REST catalog rejected our compare-and-swap because the table moved between our
+            // read of the base metadata and this commit. Unlike the ambiguous case above this is
+            // unambiguous -- CommitFailedException implements Iceberg's CleanableFailure, so
+            // nothing landed server-side -- and it self-heals identically: the next commit reloads
+            // the table and checkBase() either matches or lets updatesForIncorrectBase() recreate
+            // it from the live file set. Paimon's own core commit already durably applied the
+            // write, so only the Iceberg mirror lags, by one commit. Not worth failing a job that
+            // may be mirroring thousands of tables.
+            LOG.warn(
+                    "Commit to rest catalog was rejected for snapshot {} because the table "
+                            + "changed concurrently; not crashing the job, the next commit "
+                            + "attempt will self-heal via checkBase().",
+                    updatedForCommit.currentSnapshot() == null
+                            ? null
+                            : updatedForCommit.currentSnapshot().snapshotId(),
+                    e);
         } catch (Exception e) {
-            throw new RuntimeException("Fail to commit metadata to rest catalog.", e);
+            throw new RuntimeException(
+                    "Fail to commit metadata to rest catalog for table: " + icebergTableIdentifier,
+                    e);
         }
     }
 
@@ -273,6 +385,13 @@ public class IcebergRestMetadataCommitter implements IcebergMetadataCommitter {
 
     private RESTCatalog initRestCatalog(Map<String, String> restConfigs, Configuration conf) {
         restConfigs.put(ICEBERG_CATALOG_TYPE, "rest");
+        // Let CatalogUtil handle invalid type/catalog-impl combinations as usual.
+        if (observer != null && restConfigs.get(CatalogProperties.CATALOG_IMPL) == null) {
+            RESTCatalog catalog = new RESTCatalog(observer::buildClient);
+            catalog.setConf(conf);
+            catalog.initialize(REST_CATALOG_NAME, restConfigs);
+            return catalog;
+        }
         Catalog catalog = CatalogUtil.buildIcebergCatalog(REST_CATALOG_NAME, restConfigs, conf);
         return (RESTCatalog) catalog;
     }
@@ -399,7 +518,8 @@ public class IcebergRestMetadataCommitter implements IcebergMetadataCommitter {
             dropTable();
             return createTable(newMetadata);
         } catch (Exception e) {
-            throw new RuntimeException("Fail to recreate iceberg table.", e);
+            throw new RuntimeException(
+                    "Fail to recreate iceberg table: " + icebergTableIdentifier, e);
         }
     }
 
@@ -429,6 +549,12 @@ public class IcebergRestMetadataCommitter implements IcebergMetadataCommitter {
     // Update Iceberg REST table properties from current IcebergOptions, but only
     // if the values differ from what the REST catalog already has. This avoids
     // emitting a redundant SetProperties update on every commit.
+    //
+    // This also merges in user-supplied custom properties (metadata.iceberg.table-properties.*),
+    // since setProperties() merges into the existing property map rather than replacing it
+    // (see TableMetadata.Builder#setProperties), so these persist across the create, recreate,
+    // and steady-state update paths that all route through this method via
+    // updatesForCorrectBase().
     private void updateProperties(TableMetadata.Builder update) {
         String desiredMax = String.valueOf(icebergOptions.previousVersionsMax());
         String desiredDeleteAfter = String.valueOf(icebergOptions.deleteAfterCommitEnabled());
@@ -439,12 +565,58 @@ public class IcebergRestMetadataCommitter implements IcebergMetadataCommitter {
                         || !desiredDeleteAfter.equals(
                                 current.get(METADATA_DELETE_AFTER_COMMIT_ENABLED));
 
+        Map<String, String> customProperties = customTableProperties();
+        for (Map.Entry<String, String> entry : customProperties.entrySet()) {
+            if (!entry.getValue().equals(current.get(entry.getKey()))) {
+                changed = true;
+                break;
+            }
+        }
+
         if (changed) {
             Map<String, String> properties = new HashMap<>();
             properties.put(METADATA_PREVIOUS_VERSIONS_MAX, desiredMax);
             properties.put(METADATA_DELETE_AFTER_COMMIT_ENABLED, desiredDeleteAfter);
+            properties.putAll(customProperties);
             update.setProperties(properties);
         }
+    }
+
+    // Keys Paimon itself manages via dedicated options (previousVersionsMax(),
+    // deleteAfterCommitEnabled()) — a custom property colliding with one of these would silently
+    // override the dedicated option's value on every commit (since it's applied via putAll() after
+    // the managed values), while the "changed" comparison keeps comparing against the managed
+    // value, producing a redundant SetProperties update on every subsequent commit forever.
+    private static final Set<String> MANAGED_PROPERTIES =
+            Set.of(METADATA_PREVIOUS_VERSIONS_MAX, METADATA_DELETE_AFTER_COMMIT_ENABLED);
+
+    // Custom table properties requested via metadata.iceberg.table-properties.<key>, with
+    // Iceberg-reserved keys and Paimon-managed keys filtered out (the former because Iceberg's
+    // TableMetadata rejects them outright, the latter to avoid fighting our own dedicated options).
+    private Map<String, String> customTableProperties() {
+        Map<String, String> customProperties = icebergOptions.icebergTableProperties();
+        Map<String, String> filtered = new HashMap<>();
+        customProperties.forEach(
+                (key, value) -> {
+                    if (RESERVED_PROPERTIES.contains(key)) {
+                        LOG.warn(
+                                "Ignoring custom Iceberg table property '{}' for table {}: "
+                                        + "it collides with an Iceberg-reserved property.",
+                                key,
+                                icebergTableIdentifier);
+                    } else if (MANAGED_PROPERTIES.contains(key)) {
+                        LOG.warn(
+                                "Ignoring custom Iceberg table property '{}' for table {}: "
+                                        + "it collides with a Paimon-managed property (set "
+                                        + "metadata.iceberg.previous-versions-max / "
+                                        + "metadata.iceberg.delete-after-commit.enabled instead).",
+                                key,
+                                icebergTableIdentifier);
+                    } else {
+                        filtered.put(key, value);
+                    }
+                });
+        return filtered;
     }
 
     // -------------------------------------------------------------------------------------

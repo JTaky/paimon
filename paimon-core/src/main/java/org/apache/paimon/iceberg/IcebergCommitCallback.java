@@ -33,7 +33,6 @@ import org.apache.paimon.iceberg.manifest.IcebergManifestFile;
 import org.apache.paimon.iceberg.manifest.IcebergManifestFileMeta;
 import org.apache.paimon.iceberg.manifest.IcebergManifestList;
 import org.apache.paimon.iceberg.manifest.IcebergPartitionSummary;
-import org.apache.paimon.iceberg.metadata.IcebergDataField;
 import org.apache.paimon.iceberg.metadata.IcebergMetadata;
 import org.apache.paimon.iceberg.metadata.IcebergPartitionField;
 import org.apache.paimon.iceberg.metadata.IcebergPartitionSpec;
@@ -68,6 +67,7 @@ import org.apache.paimon.types.MapType;
 import org.apache.paimon.types.MultisetType;
 import org.apache.paimon.types.RowType;
 import org.apache.paimon.utils.DataFilePathFactories;
+import org.apache.paimon.utils.ExceptionUtils;
 import org.apache.paimon.utils.FileStorePathFactory;
 import org.apache.paimon.utils.ManifestReadThreadPool;
 import org.apache.paimon.utils.Pair;
@@ -79,6 +79,7 @@ import org.slf4j.LoggerFactory;
 
 import javax.annotation.Nullable;
 
+import java.io.FileNotFoundException;
 import java.io.IOException;
 import java.io.UncheckedIOException;
 import java.util.ArrayList;
@@ -276,6 +277,8 @@ public class IcebergCommitCallback implements CommitCallback, TagCallback {
                                                         + commitUser
                                                         + " and identifier "
                                                         + committable.identifier()
+                                                        + " for table "
+                                                        + table.name()
                                                         + ". This is unexpected."));
         long snapshotId = snapshot.id();
         createMetadata(
@@ -310,17 +313,37 @@ public class IcebergCommitCallback implements CommitCallback, TagCallback {
             Path baseMetadataPath = pathFactory.toMetadataPath(snapshotId - 1);
 
             if (table.fileIO().exists(baseMetadataPath)) {
-                createMetadataWithBase(
-                        fileChangesCollector,
-                        indexFiles.stream()
-                                .filter(
-                                        index ->
-                                                index.indexFile()
-                                                        .indexType()
-                                                        .equals(DELETION_VECTORS_INDEX))
-                                .collect(Collectors.toList()),
-                        snapshot,
-                        baseMetadataPath);
+                try {
+                    createMetadataWithBase(
+                            fileChangesCollector,
+                            indexFiles.stream()
+                                    .filter(
+                                            index ->
+                                                    index.indexFile()
+                                                            .indexType()
+                                                            .equals(DELETION_VECTORS_INDEX))
+                                    .collect(Collectors.toList()),
+                            snapshot,
+                            baseMetadataPath);
+                } catch (RuntimeException e) {
+                    if (!ExceptionUtils.findThrowable(e, FileNotFoundException.class).isPresent()) {
+                        throw e;
+                    }
+                    // The base metadata file itself exists, but a manifest or manifest list it
+                    // transitively references (from its historical snapshot chain) has already
+                    // been pruned by unrelated, later retention cleanup, so the base is unusable
+                    // even though it exists. Rebuild from scratch instead of crashing permanently
+                    // on every retry: this loses that snapshot's Iceberg-side history/lineage,
+                    // the same tradeoff already accepted when the base file is simply absent.
+                    LOG.warn(
+                            "Failed to read base Iceberg metadata {} for table {} because a file "
+                                    + "it references is missing. Falling back to recreating "
+                                    + "metadata from scratch.",
+                            baseMetadataPath,
+                            table.name(),
+                            e);
+                    createMetadataWithoutBase(snapshotId);
+                }
             } else {
                 createMetadataWithoutBase(snapshotId);
             }
@@ -358,10 +381,14 @@ public class IcebergCommitCallback implements CommitCallback, TagCallback {
             }
         }
 
+        int schemaId = (int) schemaCache.getLatestSchemaId();
+        IcebergSchema icebergSchema = schemaCache.get(schemaId);
+
         List<IcebergManifestFileMeta> dataManifestFileMetas = new ArrayList<>();
         if (!dataFileEntries.isEmpty()) {
             dataManifestFileMetas.addAll(
-                    manifestFile.rollingWrite(dataFileEntries.iterator(), snapshotId));
+                    manifestFile.rollingWrite(
+                            dataFileEntries.iterator(), snapshotId, icebergSchema));
         }
 
         List<IcebergManifestFileMeta> dvManifestFileMetas = new ArrayList<>();
@@ -370,7 +397,8 @@ public class IcebergCommitCallback implements CommitCallback, TagCallback {
                     manifestFile.rollingWrite(
                             dvFileEntries.iterator(),
                             snapshotId,
-                            IcebergManifestFileMeta.Content.DELETES));
+                            IcebergManifestFileMeta.Content.DELETES,
+                            icebergSchema));
         }
 
         List<IcebergManifestFileMeta> allManifestFileMetas = new ArrayList<>();
@@ -396,10 +424,8 @@ public class IcebergCommitCallback implements CommitCallback, TagCallback {
 
         String manifestListFileName = manifestList.writeWithoutRolling(allManifestFileMetas);
 
-        int schemaId = (int) schemaCache.getLatestSchemaId();
-        IcebergSchema icebergSchema = schemaCache.get(schemaId);
         List<IcebergPartitionField> partitionFields =
-                getPartitionFields(table.schema().partitionKeys(), icebergSchema);
+                IcebergPartitionField.create(table.schema().partitionKeys(), icebergSchema);
 
         IcebergSnapshotSummary snapshotSummary =
                 computeSnapshotSummary(
@@ -545,22 +571,6 @@ public class IcebergCommitCallback implements CommitCallback, TagCallback {
         }
     }
 
-    private List<IcebergPartitionField> getPartitionFields(
-            List<String> partitionKeys, IcebergSchema icebergSchema) {
-        Map<String, IcebergDataField> fields = new HashMap<>();
-        for (IcebergDataField field : icebergSchema.fields()) {
-            fields.put(field.name(), field);
-        }
-
-        List<IcebergPartitionField> result = new ArrayList<>();
-        int fieldId = IcebergPartitionField.FIRST_FIELD_ID;
-        for (String partitionKey : partitionKeys) {
-            result.add(new IcebergPartitionField(fields.get(partitionKey), fieldId));
-            fieldId++;
-        }
-        return result;
-    }
-
     /** VARIANT needs Iceberg row lineage, which Paimon Iceberg compatibility cannot publish. */
     static void checkVariantNotPublishable(RowType rowType) {
         Collection<String> variantFields = new LinkedHashSet<>();
@@ -623,6 +633,11 @@ public class IcebergCommitCallback implements CommitCallback, TagCallback {
             return;
         }
 
+        // the schema of this commit, used for both manifest headers and table metadata
+        SchemaCache schemaCache = new SchemaCache();
+        int schemaId = (int) schemaCache.getLatestSchemaId();
+        IcebergSchema icebergSchema = schemaCache.get(schemaId);
+
         List<IcebergManifestFileMeta> baseManifestFileMetas =
                 manifestList.read(baseMetadata.currentSnapshot().manifestList());
 
@@ -659,7 +674,7 @@ public class IcebergCommitCallback implements CommitCallback, TagCallback {
             // new metadata files.
             newDataManifestFileMetas = new ArrayList<>(baseDataManifestFileMetas);
             newDataManifestFileMetas.addAll(
-                    createNewlyAddedManifestFileMetas(addedFiles, snapshotId));
+                    createNewlyAddedManifestFileMetas(addedFiles, snapshotId, icebergSchema));
             operation = IcebergSnapshotSummary.APPEND.operation();
         } else {
             Pair<List<IcebergManifestFileMeta>, String> result =
@@ -669,7 +684,8 @@ public class IcebergCommitCallback implements CommitCallback, TagCallback {
                             modifiedPartitions,
                             baseDataManifestFileMetas,
                             snapshotId,
-                            snapshot.commitKind());
+                            snapshot.commitKind(),
+                            icebergSchema);
             newDataManifestFileMetas = result.getLeft();
             operation = result.getRight();
         }
@@ -678,7 +694,7 @@ public class IcebergCommitCallback implements CommitCallback, TagCallback {
         if (needAddDvToIceberg) {
             if (!indexFiles.isEmpty()) {
                 // reconstruct the dv index
-                newDVManifestFileMetas.addAll(createDvManifestFileMetas(snapshot));
+                newDVManifestFileMetas.addAll(createDvManifestFileMetas(snapshot, icebergSchema));
             } else {
                 // no new dv index, reuse the old one
                 newDVManifestFileMetas.addAll(baseDVManifestFileMetas);
@@ -686,7 +702,8 @@ public class IcebergCommitCallback implements CommitCallback, TagCallback {
         }
 
         // compact data manifest file if needed
-        newDataManifestFileMetas = compactMetadataIfNeeded(newDataManifestFileMetas, snapshotId);
+        newDataManifestFileMetas =
+                compactMetadataIfNeeded(newDataManifestFileMetas, snapshotId, icebergSchema);
 
         String manifestListFileName =
                 manifestList.writeWithoutRolling(
@@ -749,9 +766,6 @@ public class IcebergCommitCallback implements CommitCallback, TagCallback {
                 computeSnapshotSummary(operation, snapshot, metrics);
 
         // add new schemas if needed
-        SchemaCache schemaCache = new SchemaCache();
-        int schemaId = (int) schemaCache.getLatestSchemaId();
-        IcebergSchema icebergSchema = schemaCache.get(schemaId);
         List<IcebergSchema> schemas = baseMetadata.schemas();
         if (baseMetadata.currentSchemaId() != schemaId) {
             Preconditions.checkArgument(
@@ -912,7 +926,9 @@ public class IcebergCommitCallback implements CommitCallback, TagCallback {
     }
 
     private List<IcebergManifestFileMeta> createNewlyAddedManifestFileMetas(
-            Map<String, Pair<BinaryRow, DataFileMeta>> addedFiles, long currentSnapshotId)
+            Map<String, Pair<BinaryRow, DataFileMeta>> addedFiles,
+            long currentSnapshotId,
+            IcebergSchema icebergSchema)
             throws IOException {
         if (addedFiles.isEmpty()) {
             return Collections.emptyList();
@@ -943,7 +959,8 @@ public class IcebergCommitCallback implements CommitCallback, TagCallback {
                                             icebergFileMeta);
                                 })
                         .iterator(),
-                currentSnapshotId);
+                currentSnapshotId,
+                icebergSchema);
     }
 
     private Pair<List<IcebergManifestFileMeta>, String> createWithDeleteManifestFileMetas(
@@ -952,7 +969,8 @@ public class IcebergCommitCallback implements CommitCallback, TagCallback {
             List<BinaryRow> modifiedPartitions,
             List<IcebergManifestFileMeta> baseManifestFileMetas,
             long currentSnapshotId,
-            Snapshot.CommitKind commitKind)
+            Snapshot.CommitKind commitKind,
+            IcebergSchema icebergSchema)
             throws IOException {
         String operation = IcebergSnapshotSummary.APPEND.operation();
         List<IcebergManifestFileMeta> newManifestFileMetas = new ArrayList<>();
@@ -1029,7 +1047,8 @@ public class IcebergCommitCallback implements CommitCallback, TagCallback {
                         }
                     }
                     newManifestFileMetas.addAll(
-                            manifestFile.rollingWrite(newEntries.iterator(), currentSnapshotId));
+                            manifestFile.rollingWrite(
+                                    newEntries.iterator(), currentSnapshotId, icebergSchema));
                 }
             } else {
                 // partition of this file meta is not modified in this snapshot,
@@ -1039,7 +1058,7 @@ public class IcebergCommitCallback implements CommitCallback, TagCallback {
         }
 
         newManifestFileMetas.addAll(
-                createNewlyAddedManifestFileMetas(addedFiles, currentSnapshotId));
+                createNewlyAddedManifestFileMetas(addedFiles, currentSnapshotId, icebergSchema));
         return Pair.of(newManifestFileMetas, operation);
     }
 
@@ -1048,7 +1067,10 @@ public class IcebergCommitCallback implements CommitCallback, TagCallback {
     // -------------------------------------------------------------------------------------
 
     private List<IcebergManifestFileMeta> compactMetadataIfNeeded(
-            List<IcebergManifestFileMeta> toCompact, long currentSnapshotId) throws IOException {
+            List<IcebergManifestFileMeta> toCompact,
+            long currentSnapshotId,
+            IcebergSchema icebergSchema)
+            throws IOException {
         List<IcebergManifestFileMeta> result = new ArrayList<>();
         long targetSizeInBytes = table.coreOptions().manifestTargetSize().getBytes();
 
@@ -1114,7 +1136,8 @@ public class IcebergCommitCallback implements CommitCallback, TagCallback {
                 };
         Iterable<IcebergManifestEntry> newEntries =
                 ManifestReadThreadPool.sequentialBatchedExecute(processor, candidates, null);
-        result.addAll(manifestFile.rollingWrite(newEntries.iterator(), currentSnapshotId));
+        result.addAll(
+                manifestFile.rollingWrite(newEntries.iterator(), currentSnapshotId, icebergSchema));
         return result;
     }
 
@@ -1139,11 +1162,21 @@ public class IcebergCommitCallback implements CommitCallback, TagCallback {
 
     private void expireManifestList(String toExpire, String next) {
         Set<IcebergManifestFileMeta> metaInUse = new HashSet<>(manifestList.read(next));
-        for (IcebergManifestFileMeta meta : manifestList.read(toExpire)) {
-            if (metaInUse.contains(meta)) {
-                continue;
+        try {
+            for (IcebergManifestFileMeta meta : manifestList.read(toExpire)) {
+                if (metaInUse.contains(meta)) {
+                    continue;
+                }
+                table.fileIO().deleteQuietly(new Path(meta.manifestPath()));
             }
-            table.fileIO().deleteQuietly(new Path(meta.manifestPath()));
+        } catch (RuntimeException e) {
+            if (!ExceptionUtils.findThrowable(e, FileNotFoundException.class).isPresent()) {
+                throw e;
+            }
+            // A retry of this cleanup pass (e.g. after a crash between the two calls below)
+            // can be asked to expire a list an earlier pass already deleted. The only reason
+            // to read it here is to delete what it references, and that earlier pass already
+            // did so.
         }
         table.fileIO().deleteQuietly(pathFactory.toManifestListPath(toExpire));
     }
@@ -1165,6 +1198,13 @@ public class IcebergCommitCallback implements CommitCallback, TagCallback {
                     continue;
                 }
                 expiredManifestLists.add(listName);
+
+                // A retained metadata JSON can reference a list an earlier rebuild already
+                // deleted. Reading it must not fail: we only open it to delete what it
+                // points at, and that earlier pass already did so.
+                if (!table.fileIO().exists(listPath)) {
+                    continue;
+                }
 
                 for (IcebergManifestFileMeta meta : manifestList.read(listName)) {
                     String metaName = new Path(meta.manifestPath()).getName();
@@ -1288,7 +1328,8 @@ public class IcebergCommitCallback implements CommitCallback, TagCallback {
                     snapshotId);
 
         } catch (IOException e) {
-            throw new UncheckedIOException("Failed to create tag " + tagName, e);
+            throw new UncheckedIOException(
+                    "Failed to create tag " + tagName + " for table " + table.name(), e);
         }
     }
 
@@ -1345,7 +1386,8 @@ public class IcebergCommitCallback implements CommitCallback, TagCallback {
                     tagName);
 
         } catch (IOException e) {
-            throw new UncheckedIOException("Failed to create tag " + tagName, e);
+            throw new UncheckedIOException(
+                    "Failed to create tag " + tagName + " for table " + table.name(), e);
         }
     }
 
@@ -1363,7 +1405,8 @@ public class IcebergCommitCallback implements CommitCallback, TagCallback {
                 && formatVersion == IcebergMetadata.FORMAT_VERSION_V3;
     }
 
-    private List<IcebergManifestFileMeta> createDvManifestFileMetas(Snapshot snapshot) {
+    private List<IcebergManifestFileMeta> createDvManifestFileMetas(
+            Snapshot snapshot, IcebergSchema icebergSchema) {
         List<IcebergManifestEntry> icebergDvEntries = new ArrayList<>();
 
         long snapshotId = snapshot.id();
@@ -1416,7 +1459,10 @@ public class IcebergCommitCallback implements CommitCallback, TagCallback {
         }
 
         return manifestFile.rollingWrite(
-                icebergDvEntries.iterator(), snapshotId, IcebergManifestFileMeta.Content.DELETES);
+                icebergDvEntries.iterator(),
+                snapshotId,
+                IcebergManifestFileMeta.Content.DELETES,
+                icebergSchema);
     }
 
     // -------------------------------------------------------------------------------------

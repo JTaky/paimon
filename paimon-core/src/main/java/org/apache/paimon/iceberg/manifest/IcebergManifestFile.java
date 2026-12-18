@@ -25,12 +25,15 @@ import org.apache.paimon.format.FormatReaderFactory;
 import org.apache.paimon.format.FormatWriterFactory;
 import org.apache.paimon.format.SimpleColStats;
 import org.apache.paimon.format.SimpleStatsCollector;
+import org.apache.paimon.format.SupportsFileMetadata;
 import org.apache.paimon.fs.FileIO;
 import org.apache.paimon.fs.Path;
 import org.apache.paimon.iceberg.IcebergOptions;
 import org.apache.paimon.iceberg.IcebergPathFactory;
 import org.apache.paimon.iceberg.manifest.IcebergManifestFileMeta.Content;
+import org.apache.paimon.iceberg.metadata.IcebergPartitionField;
 import org.apache.paimon.iceberg.metadata.IcebergPartitionSpec;
+import org.apache.paimon.iceberg.metadata.IcebergSchema;
 import org.apache.paimon.io.RollingFileWriterImpl;
 import org.apache.paimon.io.SingleFileWriter;
 import org.apache.paimon.manifest.ManifestEntry;
@@ -41,15 +44,19 @@ import org.apache.paimon.types.DataType;
 import org.apache.paimon.types.RowType;
 import org.apache.paimon.utils.CloseableIterator;
 import org.apache.paimon.utils.Filter;
+import org.apache.paimon.utils.JsonSerdeUtil;
 import org.apache.paimon.utils.ObjectsFile;
 import org.apache.paimon.utils.PathFactory;
+import org.apache.paimon.utils.Preconditions;
 
 import javax.annotation.Nullable;
 
 import java.io.IOException;
 import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.Iterator;
 import java.util.List;
+import java.util.Map;
 import java.util.Objects;
 
 import static org.apache.paimon.iceberg.manifest.IcebergConversions.toByteBuffer;
@@ -65,6 +72,8 @@ public class IcebergManifestFile extends ObjectsFile<IcebergManifestEntry> {
     private final RowType partitionType;
     private final FormatWriterFactory writerFactory;
     private final MemorySize targetFileSize;
+    private final List<String> partitionKeys;
+    private final int formatVersion;
 
     public IcebergManifestFile(
             FileIO fileIO,
@@ -73,7 +82,9 @@ public class IcebergManifestFile extends ObjectsFile<IcebergManifestEntry> {
             FormatWriterFactory writerFactory,
             String compression,
             PathFactory pathFactory,
-            MemorySize targetFileSize) {
+            MemorySize targetFileSize,
+            List<String> partitionKeys,
+            int formatVersion) {
         super(
                 fileIO,
                 new IcebergManifestEntrySerializer(partitionType),
@@ -83,9 +94,15 @@ public class IcebergManifestFile extends ObjectsFile<IcebergManifestEntry> {
                 compression,
                 pathFactory,
                 null);
+        // Iceberg readers need the schema and partition spec in the manifest header.
+        Preconditions.checkArgument(
+                writerFactory instanceof SupportsFileMetadata,
+                "Iceberg manifest format must support file metadata");
         this.partitionType = partitionType;
         this.writerFactory = writerFactory;
         this.targetFileSize = targetFileSize;
+        this.partitionKeys = partitionKeys;
+        this.formatVersion = formatVersion;
     }
 
     @VisibleForTesting
@@ -121,7 +138,9 @@ public class IcebergManifestFile extends ObjectsFile<IcebergManifestEntry> {
                 manifestFileAvro.createWriterFactory(entryType),
                 avroOptions.get(IcebergOptions.MANIFEST_COMPRESSION),
                 pathFactory.manifestFileFactory(),
-                table.coreOptions().manifestTargetSize());
+                table.coreOptions().manifestTargetSize(),
+                table.schema().partitionKeys(),
+                table.coreOptions().toConfiguration().get(IcebergOptions.FORMAT_VERSION));
     }
 
     public List<IcebergManifestEntry> read(IcebergManifestFileMeta meta) {
@@ -162,17 +181,26 @@ public class IcebergManifestFile extends ObjectsFile<IcebergManifestEntry> {
         }
     }
 
+    /**
+     * Writes manifest files whose Avro header carries the Iceberg metadata for the given schema,
+     * which should be the schema written to the table metadata of the same snapshot.
+     */
     public List<IcebergManifestFileMeta> rollingWrite(
-            Iterator<IcebergManifestEntry> entries, long sequenceNumber) {
+            Iterator<IcebergManifestEntry> entries,
+            long sequenceNumber,
+            IcebergSchema icebergSchema) {
 
-        return rollingWrite(entries, sequenceNumber, Content.DATA);
+        return rollingWrite(entries, sequenceNumber, Content.DATA, icebergSchema);
     }
 
     public List<IcebergManifestFileMeta> rollingWrite(
-            Iterator<IcebergManifestEntry> entries, long sequenceNumber, Content content) {
+            Iterator<IcebergManifestEntry> entries,
+            long sequenceNumber,
+            Content content,
+            IcebergSchema icebergSchema) {
         RollingFileWriterImpl<IcebergManifestEntry, IcebergManifestFileMeta> writer =
                 new RollingFileWriterImpl<>(
-                        () -> createWriter(sequenceNumber, content),
+                        () -> createWriter(sequenceNumber, content, icebergSchema),
                         targetFileSize.getBytes(),
                         Long.MAX_VALUE);
         try {
@@ -185,9 +213,26 @@ public class IcebergManifestFile extends ObjectsFile<IcebergManifestEntry> {
     }
 
     public SingleFileWriter<IcebergManifestEntry, IcebergManifestFileMeta> createWriter(
-            long sequenceNumber, Content content) {
+            long sequenceNumber, Content content, IcebergSchema icebergSchema) {
+        Map<String, String> metadata = createHeaderMetadata(content, icebergSchema);
+        SupportsFileMetadata metadataWriterFactory = (SupportsFileMetadata) writerFactory;
+        FormatWriterFactory manifestWriterFactory =
+                (out, compression) -> metadataWriterFactory.create(out, compression, metadata);
         return new IcebergManifestEntryWriter(
-                writerFactory, pathFactory.newPath(), compression, sequenceNumber, content);
+                manifestWriterFactory, pathFactory.newPath(), compression, sequenceNumber, content);
+    }
+
+    private Map<String, String> createHeaderMetadata(Content content, IcebergSchema icebergSchema) {
+        List<IcebergPartitionField> partitionFields =
+                IcebergPartitionField.create(partitionKeys, icebergSchema);
+        Map<String, String> metadata = new HashMap<>();
+        metadata.put("schema", icebergSchema.toJson());
+        metadata.put("schema-id", String.valueOf(icebergSchema.schemaId()));
+        metadata.put("partition-spec", JsonSerdeUtil.toJson(partitionFields));
+        metadata.put("partition-spec-id", String.valueOf(IcebergPartitionSpec.SPEC_ID));
+        metadata.put("format-version", String.valueOf(formatVersion));
+        metadata.put("content", content == Content.DATA ? "data" : "deletes");
+        return metadata;
     }
 
     private class IcebergManifestEntryWriter

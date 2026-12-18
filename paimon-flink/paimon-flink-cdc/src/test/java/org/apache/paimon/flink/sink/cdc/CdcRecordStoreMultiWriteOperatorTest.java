@@ -19,23 +19,32 @@
 package org.apache.paimon.flink.sink.cdc;
 
 import org.apache.paimon.CoreOptions;
+import org.apache.paimon.Snapshot;
 import org.apache.paimon.catalog.Catalog;
 import org.apache.paimon.catalog.CatalogContext;
 import org.apache.paimon.catalog.CatalogFactory;
 import org.apache.paimon.catalog.CatalogLoader;
 import org.apache.paimon.catalog.Identifier;
+import org.apache.paimon.data.InternalRow;
+import org.apache.paimon.flink.sink.CommitterOperatorFactory;
 import org.apache.paimon.flink.sink.MultiTableCommittable;
 import org.apache.paimon.flink.sink.MultiTableCommittableTypeInfo;
+import org.apache.paimon.flink.sink.RestoreCommittableStateManager;
+import org.apache.paimon.flink.sink.StoreMultiCommitter;
 import org.apache.paimon.flink.sink.StoreSinkWrite;
 import org.apache.paimon.flink.sink.StoreSinkWriteImpl;
+import org.apache.paimon.flink.sink.WrappedManifestCommittableSerializer;
 import org.apache.paimon.fs.Path;
+import org.apache.paimon.manifest.WrappedManifestCommittable;
 import org.apache.paimon.operation.AbstractFileStoreWrite;
 import org.apache.paimon.options.CatalogOptions;
 import org.apache.paimon.options.Options;
+import org.apache.paimon.reader.RecordReaderIterator;
 import org.apache.paimon.schema.Schema;
 import org.apache.paimon.schema.SchemaChange;
 import org.apache.paimon.schema.SchemaManager;
 import org.apache.paimon.table.FileStoreTable;
+import org.apache.paimon.table.source.ReadBuilder;
 import org.apache.paimon.types.DataType;
 import org.apache.paimon.types.DataTypes;
 import org.apache.paimon.types.RowKind;
@@ -46,8 +55,14 @@ import org.apache.paimon.utils.TraceableFileIO;
 import org.apache.flink.api.common.ExecutionConfig;
 import org.apache.flink.api.common.typeutils.TypeSerializer;
 import org.apache.flink.api.java.tuple.Tuple2;
+import org.apache.flink.core.memory.DataInputDeserializer;
+import org.apache.flink.core.memory.DataOutputSerializer;
 import org.apache.flink.runtime.checkpoint.OperatorSubtaskState;
 import org.apache.flink.runtime.state.JavaSerializer;
+import org.apache.flink.streaming.api.operators.BoundedOneInput;
+import org.apache.flink.streaming.api.watermark.Watermark;
+import org.apache.flink.streaming.runtime.streamrecord.StreamElementSerializer;
+import org.apache.flink.streaming.runtime.streamrecord.StreamRecord;
 import org.apache.flink.streaming.util.OneInputStreamOperatorTestHarness;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
@@ -687,6 +702,198 @@ public class CdcRecordStoreMultiWriteOperatorTest {
         runner.stop();
         t.join();
         harness.close();
+    }
+
+    @Test
+    @Timeout(30)
+    public void testRestoresPerTableInputMinimumWithoutCarryingItAcrossIntervals()
+            throws Exception {
+        String property = "dd.rcii.input-min-ms";
+        long blueMin = 1_787_000_000_123L;
+        long greenMin = blueMin - 600_007L;
+        long nextMin = blueMin + 752_019L;
+        long watermark = blueMin - 1_000_000L;
+        Identifier blue = Identifier.create(databaseName, "changes_blue");
+        Identifier green = Identifier.create(databaseName, "changes_green");
+        Map<String, String> options = new HashMap<>(firstTableSchema.options());
+        // Avro exercises the real writer without adding a Hadoop runtime test dependency.
+        options.put(CoreOptions.FILE_FORMAT.key(), CoreOptions.FILE_FORMAT_AVRO);
+        options.put(CdcRecordStoreWriteOperator.SKIP_CORRUPT_RECORD.key(), "true");
+        options.put(CdcRecordStoreWriteOperator.MAX_RETRY_NUM_TIMES.key(), "0");
+        options.put(CoreOptions.IGNORE_DELETE.key(), "true");
+        Schema schema =
+                new Schema(
+                        firstTableSchema.fields(),
+                        firstTableSchema.partitionKeys(),
+                        firstTableSchema.primaryKeys(),
+                        options,
+                        "");
+        createTestTables(catalog, Tuple2.of(blue, schema), Tuple2.of(green, schema));
+        Map<String, String> environment = new HashMap<>(System.getenv());
+        try {
+            CommonTestUtils.setEnv(
+                    Collections.singletonMap("DD_RCII_COMMIT_LAG_REPORTER", "unused.by.flink"),
+                    false);
+            try (OneInputStreamOperatorTestHarness<CdcMultiplexRecord, MultiTableCommittable> left =
+                            createTestHarness(catalogLoader);
+                    OneInputStreamOperatorTestHarness<CdcMultiplexRecord, MultiTableCommittable>
+                            right = createTestHarness(catalogLoader)) {
+                left.open();
+                right.open();
+                left.processElement(change(blue, 0, "1", "left"), blueMin + 23L);
+                left.processElement(change(green, 0, "1", "green"), greenMin);
+                left.processElement(change(blue, 0, "not-an-integer", "invalid"), greenMin - 1);
+                left.processElement(change(blue, 0, "1", "left", RowKind.DELETE), greenMin - 2);
+                right.processElement(change(blue, 1, "1", "loser"), blueMin);
+                right.processElement(change(blue, 1, "1", "winner"), blueMin + 51L);
+
+                OperatorSubtaskState saved;
+                try (OneInputStreamOperatorTestHarness<MultiTableCommittable, MultiTableCommittable>
+                        committer = createLagCommitter()) {
+                    committer.open();
+                    committer.processWatermark(new Watermark(watermark));
+                    checkpoint(1, committer, left, right);
+                    saved = committer.snapshot(1, 1);
+                }
+                assertThat(latestSnapshot(blue)).isNull();
+
+                try (OneInputStreamOperatorTestHarness<MultiTableCommittable, MultiTableCommittable>
+                        restored = createLagCommitter()) {
+                    restored.initializeState(saved);
+                    restored.open();
+                    assertThat(latestSnapshot(blue).properties())
+                            .containsEntry(property, Long.toString(blueMin));
+                    assertThat(latestSnapshot(blue).watermark()).isEqualTo(watermark);
+                    assertThat(latestSnapshot(green).properties())
+                            .containsEntry(property, Long.toString(greenMin));
+                    assertThat(values(blue)).containsExactlyInAnyOrder("left", "winner");
+
+                    // Left still has a green writer, but only right accepts green input now.
+                    long greenNext = nextMin - 19;
+                    right.processElement(change(green, 1, "2", "next green input"), greenNext);
+                    checkpoint(2, restored, left, right);
+                    restored.snapshot(2, 2);
+                    restored.notifyOfCompletedCheckpoint(2);
+                    assertThat(latestSnapshot(blue).commitIdentifier()).isEqualTo(2L);
+                    assertThat(latestSnapshot(blue).properties()).isNullOrEmpty();
+                    assertThat(latestSnapshot(green).properties())
+                            .containsEntry(property, Long.toString(greenNext));
+
+                    // Poll a regular checkpoint with a bounded contribution for the same table.
+                    long boundedMin = nextMin - 1;
+                    left.processElement(change(blue, 0, "2", "first bounded input"), boundedMin);
+                    left.processElement(change(green, 0, "2", "unknown time"), 0L);
+                    ((BoundedOneInput) left.getOperator()).endInput();
+                    forwardCommittables(left, restored);
+                    right.processElement(change(blue, 1, "2", "regular checkpoint"), nextMin);
+                    checkpoint(3, restored, right);
+                    restored.snapshot(3, 3);
+                    restored.notifyOfCompletedCheckpoint(3);
+                    assertThat(latestSnapshot(blue).properties())
+                            .containsEntry(property, Long.toString(nextMin));
+
+                    // Re-combine the bounded input. The earlier minimum and the earlier unknown
+                    // must both survive when another writer supplies valid timestamps.
+                    right.processElement(change(blue, 1, "3", "second bounded input"), nextMin + 1);
+                    right.processElement(change(green, 1, "3", "known time"), nextMin + 2);
+                    ((BoundedOneInput) right.getOperator()).endInput();
+                    forwardCommittables(right, restored);
+                    ((BoundedOneInput) restored.getOperator()).endInput();
+                    restored.snapshot(4, 4);
+                    restored.notifyOfCompletedCheckpoint(4);
+                    assertThat(latestSnapshot(blue).properties())
+                            .containsEntry(property, Long.toString(boundedMin));
+                    assertThat(latestSnapshot(green).properties())
+                            .containsEntry(property, "unknown");
+                }
+            }
+        } finally {
+            CommonTestUtils.setEnv(environment);
+        }
+    }
+
+    private static CdcMultiplexRecord change(
+            Identifier table, int partition, String key, String v) {
+        return change(table, partition, key, v, RowKind.INSERT);
+    }
+
+    private static CdcMultiplexRecord change(
+            Identifier table, int partition, String key, String v, RowKind rowKind) {
+        Map<String, String> fields = new HashMap<>();
+        fields.put("pt", Integer.toString(partition));
+        fields.put("k", key);
+        fields.put("v", v);
+        return CdcMultiplexRecord.fromCdcRecord(
+                table.getDatabaseName(), table.getObjectName(), new CdcRecord(rowKind, fields));
+    }
+
+    private Snapshot latestSnapshot(Identifier table) throws Exception {
+        return ((FileStoreTable) catalog.getTable(table)).snapshotManager().latestSnapshot();
+    }
+
+    private List<String> values(Identifier table) throws Exception {
+        ReadBuilder read = ((FileStoreTable) catalog.getTable(table)).newReadBuilder();
+        List<String> values = new ArrayList<>();
+        try (RecordReaderIterator<InternalRow> rows =
+                new RecordReaderIterator<>(read.newRead().createReader(read.newScan().plan()))) {
+            while (rows.hasNext()) {
+                values.add(rows.next().getString(2).toString());
+            }
+        }
+        return values;
+    }
+
+    private OneInputStreamOperatorTestHarness<MultiTableCommittable, MultiTableCommittable>
+            createLagCommitter() throws Exception {
+        CommitterOperatorFactory<MultiTableCommittable, WrappedManifestCommittable> factory =
+                new CommitterOperatorFactory<>(
+                        true,
+                        false,
+                        commitUser,
+                        context -> new StoreMultiCommitter(catalogLoader, context),
+                        new RestoreCommittableStateManager<>(
+                                WrappedManifestCommittableSerializer::new, true));
+        TypeSerializer<MultiTableCommittable> serializer =
+                new MultiTableCommittableTypeInfo().createSerializer(new ExecutionConfig());
+        OneInputStreamOperatorTestHarness<MultiTableCommittable, MultiTableCommittable> harness =
+                new OneInputStreamOperatorTestHarness<>(factory, serializer);
+        harness.setup(serializer);
+        return harness;
+    }
+
+    @SafeVarargs
+    private static void checkpoint(
+            long checkpointId,
+            OneInputStreamOperatorTestHarness<MultiTableCommittable, MultiTableCommittable>
+                    committer,
+            OneInputStreamOperatorTestHarness<CdcMultiplexRecord, MultiTableCommittable>... writers)
+            throws Exception {
+        for (OneInputStreamOperatorTestHarness<CdcMultiplexRecord, MultiTableCommittable> writer :
+                writers) {
+            writer.prepareSnapshotPreBarrier(checkpointId);
+            forwardCommittables(writer, committer);
+        }
+    }
+
+    private static void forwardCommittables(
+            OneInputStreamOperatorTestHarness<CdcMultiplexRecord, MultiTableCommittable> writer,
+            OneInputStreamOperatorTestHarness<MultiTableCommittable, MultiTableCommittable>
+                    committer)
+            throws Exception {
+        StreamElementSerializer<MultiTableCommittable> serializer =
+                new StreamElementSerializer<>(
+                        new MultiTableCommittableTypeInfo()
+                                .createSerializer(new ExecutionConfig()));
+        DataOutputSerializer bytes = new DataOutputSerializer(128);
+        for (StreamRecord<?> record : writer.extractOutputStreamRecords()) {
+            serializer.serialize(record, bytes);
+            committer.processElement(
+                    serializer
+                            .deserialize(new DataInputDeserializer(bytes.getCopyOfBuffer()))
+                            .asRecord());
+            bytes.clear();
+        }
+        writer.getOutput().clear();
     }
 
     private OneInputStreamOperatorTestHarness<CdcMultiplexRecord, MultiTableCommittable>

@@ -84,6 +84,14 @@ under the License.
 
         <dependency>
             <groupId>org.apache.paimon</groupId>
+            <artifactId>paimon-common</artifactId>
+            <version>${project.version}</version>
+            <type>test-jar</type>
+            <scope>test</scope>
+        </dependency>
+
+        <dependency>
+            <groupId>org.apache.paimon</groupId>
             <artifactId>paimon-flink-common</artifactId>
             <version>${project.version}</version>
             <scope>test</scope>
@@ -237,6 +245,20 @@ under the License.
             <groupId>org.apache.commons</groupId>
             <artifactId>commons-compress</artifactId>
             <version>1.21</version>
+            <scope>test</scope>
+        </dependency>
+
+        <!-- mockito is not transitively provided by paimon-common's test scope, so we
+             declare it explicitly here to be able to simulate ambiguous REST catalog
+             commit responses (CommitStateUnknownException) in tests. We use
+             ${mockito-junit-jupiter.version} (already defined by the root pom) rather than
+             ${mockito.version} (3.4.6), because 3.4.6's bundled Byte Buddy cannot instrument
+             classes compiled for JDK 17, which this module's tests run on. -->
+        <dependency>
+            <groupId>org.mockito</groupId>
+            <artifactId>mockito-core</artifactId>
+            <version>${mockito-junit-jupiter.version}</version>
+            <type>jar</type>
             <scope>test</scope>
         </dependency>
 

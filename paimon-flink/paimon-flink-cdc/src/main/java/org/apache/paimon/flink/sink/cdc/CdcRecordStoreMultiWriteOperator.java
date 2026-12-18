@@ -31,9 +31,11 @@ import org.apache.paimon.flink.sink.StoreSinkWriteImpl;
 import org.apache.paimon.flink.sink.StoreSinkWriteState;
 import org.apache.paimon.flink.sink.StoreSinkWriteStateImpl;
 import org.apache.paimon.flink.utils.RuntimeContextUtils;
+import org.apache.paimon.manifest.RciiCommitLag;
 import org.apache.paimon.options.Options;
 import org.apache.paimon.table.BucketMode;
 import org.apache.paimon.table.FileStoreTable;
+import org.apache.paimon.table.sink.SinkRecord;
 import org.apache.paimon.utils.ExecutorThreadFactory;
 
 import org.apache.flink.runtime.state.StateInitializationContext;
@@ -42,6 +44,7 @@ import org.apache.flink.streaming.api.operators.StreamOperator;
 import org.apache.flink.streaming.api.operators.StreamOperatorFactory;
 import org.apache.flink.streaming.api.operators.StreamOperatorParameters;
 import org.apache.flink.streaming.runtime.streamrecord.StreamRecord;
+import org.apache.flink.types.LongValue;
 
 import java.io.IOException;
 import java.util.HashMap;
@@ -76,6 +79,8 @@ public class CdcRecordStoreMultiWriteOperator
     private Map<Identifier, FileStoreTable> tables;
     private StoreSinkWriteState state;
     private Map<Identifier, StoreSinkWrite> writes;
+    // Per-interval minima by physical database and table; no composite key or boxed long per row.
+    private transient Map<String, Map<String, LongValue>> inputMinima;
     private String commitUser;
     private ExecutorService compactExecutor;
 
@@ -112,6 +117,7 @@ public class CdcRecordStoreMultiWriteOperator
                         (tableName, partition, bucket) -> true);
         tables = new HashMap<>();
         writes = new HashMap<>();
+        inputMinima = RciiCommitLag.reporterClassName() == null ? null : new HashMap<>();
         compactExecutor =
                 Executors.newSingleThreadScheduledExecutor(
                         new ExecutorThreadFactory(
@@ -177,13 +183,25 @@ public class CdcRecordStoreMultiWriteOperator
             } else {
                 throw new RuntimeException(
                         "Unable to process element. Possibly a corrupt record: "
-                                + (logCorruptRecord ? record : "<redacted>"));
+                                + (logCorruptRecord ? record : "<redacted>")
+                                + ", table "
+                                + tableId);
             }
         } else {
+            SinkRecord accepted;
             try {
-                write.write(optionalConverted.get());
+                accepted = write.write(optionalConverted.get());
             } catch (Exception e) {
-                throw new IOException(e);
+                throw new IOException("Failed to write record for table " + tableId, e);
+            }
+            if (accepted != null && inputMinima != null) {
+                LongValue minimum =
+                        inputMinima
+                                .computeIfAbsent(databaseName, ignored -> new HashMap<>())
+                                .computeIfAbsent(
+                                        tableName, ignored -> new LongValue(Long.MAX_VALUE));
+                long timestamp = RciiCommitLag.normalizeInputTimestamp(element.getTimestamp());
+                minimum.setValue(Math.min(minimum.getValue(), timestamp));
             }
         }
     }
@@ -236,6 +254,25 @@ public class CdcRecordStoreMultiWriteOperator
             catalog.close();
             catalog = null;
         }
+    }
+
+    @Override
+    protected void emitCommittables(boolean waitCompaction, long checkpointId) throws IOException {
+        if (inputMinima == null || inputMinima.isEmpty()) {
+            super.emitCommittables(waitCompaction, checkpointId);
+            return;
+        }
+
+        // Consume the minimum on the first envelope for each table.
+        for (MultiTableCommittable committable : prepareCommit(waitCompaction, checkpointId)) {
+            Map<String, LongValue> tables = inputMinima.get(committable.getDatabase());
+            LongValue minimum = tables == null ? null : tables.remove(committable.getTable());
+            output.collect(
+                    minimum == null
+                            ? new StreamRecord<>(committable)
+                            : new StreamRecord<>(committable, minimum.getValue()));
+        }
+        inputMinima.clear();
     }
 
     @Override

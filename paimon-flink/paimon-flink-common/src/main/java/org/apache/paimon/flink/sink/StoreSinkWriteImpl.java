@@ -20,10 +20,12 @@ package org.apache.paimon.flink.sink;
 
 import org.apache.paimon.data.BinaryRow;
 import org.apache.paimon.data.InternalRow;
+import org.apache.paimon.data.serializer.InternalRowSerializer;
 import org.apache.paimon.disk.IOManagerImpl;
 import org.apache.paimon.flink.metrics.FlinkMetricRegistry;
 import org.apache.paimon.io.DataFileMeta;
 import org.apache.paimon.memory.MemoryPoolFactory;
+import org.apache.paimon.metrics.Counter;
 import org.apache.paimon.operation.FileStoreWrite;
 import org.apache.paimon.operation.WriteRestore;
 import org.apache.paimon.table.FileStoreTable;
@@ -49,6 +51,13 @@ public class StoreSinkWriteImpl implements StoreSinkWrite {
 
     private static final Logger LOG = LoggerFactory.getLogger(StoreSinkWriteImpl.class);
 
+    /** Per-(table, subtask) write throughput, unlike the commit-gated CommitMetrics counters. */
+    private static final String WRITER_METRIC_GROUP = "writer";
+
+    private static final String ROWS_WRITTEN_METRIC = "rowsWritten";
+
+    private static final String BYTES_WRITTEN_METRIC = "bytesWritten";
+
     protected final String commitUser;
     protected final StoreSinkWriteState state;
     private final IOManagerImpl paimonIOManager;
@@ -57,6 +66,12 @@ public class StoreSinkWriteImpl implements StoreSinkWrite {
     private final boolean isStreamingMode;
     private final MemoryPoolFactory memoryPoolFactory;
     @Nullable private final MetricGroup metricGroup;
+    @Nullable private final Counter rowsWritten;
+    @Nullable private final Counter bytesWritten;
+    // Best-effort size estimation only: reused to convert an InternalRow into the BinaryRow
+    // layout so its serialized size can be read off with getSizeInBytes(). Not on the write path
+    // itself -- estimation failures never affect rowsWritten or the returned record.
+    @Nullable private final InternalRowSerializer rowSizeSerializer;
 
     @Nullable private UriReaderFactory blobDescriptorReaderFactory;
 
@@ -80,6 +95,21 @@ public class StoreSinkWriteImpl implements StoreSinkWrite {
         this.isStreamingMode = isStreamingMode;
         this.memoryPoolFactory = memoryPoolFactory;
         this.metricGroup = metricGroup;
+        // Not in newTableWrite: replace() rebuilds it on schema evolution, resetting the counter.
+        this.rowsWritten =
+                metricGroup == null
+                        ? null
+                        : new FlinkMetricRegistry(metricGroup)
+                                .createTableMetricGroup(WRITER_METRIC_GROUP, table.name())
+                                .counter(ROWS_WRITTEN_METRIC);
+        this.bytesWritten =
+                metricGroup == null
+                        ? null
+                        : new FlinkMetricRegistry(metricGroup)
+                                .createTableMetricGroup(WRITER_METRIC_GROUP, table.name())
+                                .counter(BYTES_WRITTEN_METRIC);
+        this.rowSizeSerializer =
+                metricGroup == null ? null : new InternalRowSerializer(table.rowType());
         this.write = newTableWrite(table);
     }
 
@@ -113,19 +143,55 @@ public class StoreSinkWriteImpl implements StoreSinkWrite {
     @Override
     @Nullable
     public SinkRecord write(InternalRow rowData) throws Exception {
-        return write.writeAndReturn(withBlobDescriptorReader(rowData));
+        return countRow(write.writeAndReturn(withBlobDescriptorReader(rowData)));
     }
 
     @Override
     @Nullable
     public SinkRecord write(InternalRow rowData, int bucket) throws Exception {
-        return write.writeAndReturn(withBlobDescriptorReader(rowData), bucket);
+        return countRow(write.writeAndReturn(withBlobDescriptorReader(rowData), bucket));
     }
 
     private InternalRow withBlobDescriptorReader(InternalRow rowData) {
         return blobDescriptorReaderFactory == null
                 ? rowData
                 : new BlobDescriptorResolvingRow(rowData, blobDescriptorReaderFactory);
+    }
+
+    /**
+     * Counts accepted rows. On the result, not on entry: writeAndReturn returns null for rows the
+     * row-kind filter drops. In both overloads because they do not delegate to each other.
+     *
+     * <p>Rows entering the write buffer, so an upper bound on LAST_DELTA_RECORDS_APPENDED --
+     * MergeTreeWriter merges same-key rows on flush.
+     */
+    @Nullable
+    private SinkRecord countRow(@Nullable SinkRecord record) {
+        if (rowsWritten != null && record != null) {
+            rowsWritten.inc();
+            estimateSize(record.row());
+        }
+        return record;
+    }
+
+    /**
+     * Best-effort per-row size estimate, added alongside {@link #rowsWritten}. Reuses {@link
+     * InternalRowSerializer#toBinaryRow} (the same conversion the write buffer already relies on
+     * elsewhere) to get a {@link BinaryRow} and read its serialized size.
+     *
+     * <p>Any failure (unexpected row shape, arity mismatch, etc.) is swallowed and the row is
+     * simply not counted -- this must never throw out of the write path, and per-row logging would
+     * be far too noisy here.
+     */
+    private void estimateSize(InternalRow row) {
+        if (bytesWritten == null || rowSizeSerializer == null) {
+            return;
+        }
+        try {
+            bytesWritten.inc(rowSizeSerializer.toBinaryRow(row).getSizeInBytes());
+        } catch (RuntimeException e) {
+            // Best-effort only: skip counting this row's bytes rather than risk the write path.
+        }
     }
 
     @Override

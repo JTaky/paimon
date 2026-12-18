@@ -43,6 +43,9 @@ import static org.apache.paimon.CoreOptions.createCommitUser;
 import static org.apache.paimon.flink.FlinkConnectorOptions.END_INPUT_WATERMARK;
 import static org.apache.paimon.flink.FlinkConnectorOptions.PARTITION_MARK_DONE_RECOVER_FROM_STATE;
 import static org.apache.paimon.flink.FlinkConnectorOptions.SINK_COMMITTER_OPERATOR_CHAINING;
+import static org.apache.paimon.flink.FlinkConnectorOptions.SINK_COMMITTER_RECOVERY_FAILOVER_DELAY_MAX;
+import static org.apache.paimon.flink.FlinkConnectorOptions.SINK_COMMITTER_RECOVERY_FAILOVER_DELAY_PER_COMMITTABLE;
+import static org.apache.paimon.flink.FlinkConnectorOptions.SINK_COMMITTER_RECOVERY_FAILOVER_DELAY_SCALING;
 import static org.apache.paimon.flink.FlinkConnectorOptions.SINK_MANAGED_WRITER_BUFFER_MEMORY;
 import static org.apache.paimon.flink.FlinkConnectorOptions.SINK_USE_MANAGED_MEMORY;
 import static org.apache.paimon.flink.sink.FlinkSink.assertBatchAdaptiveParallelism;
@@ -208,6 +211,9 @@ public class CombinedTableCompactorSink implements Serializable {
     protected CommittableStateManager<WrappedManifestCommittable> createCommittableStateManager() {
         return new RestoreAndFailCommittableStateManager<>(
                 WrappedManifestCommittableSerializer::new,
-                options.get(PARTITION_MARK_DONE_RECOVER_FROM_STATE));
+                options.get(PARTITION_MARK_DONE_RECOVER_FROM_STATE),
+                options.get(SINK_COMMITTER_RECOVERY_FAILOVER_DELAY_PER_COMMITTABLE),
+                options.get(SINK_COMMITTER_RECOVERY_FAILOVER_DELAY_MAX),
+                options.get(SINK_COMMITTER_RECOVERY_FAILOVER_DELAY_SCALING));
     }
 }

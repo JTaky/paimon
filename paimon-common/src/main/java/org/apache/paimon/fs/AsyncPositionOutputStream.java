@@ -22,6 +22,8 @@ import org.apache.paimon.annotation.VisibleForTesting;
 import org.apache.paimon.utils.FixLenByteArrayOutputStream;
 
 import java.io.IOException;
+import java.io.InterruptedIOException;
+import java.net.SocketTimeoutException;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.ExecutorService;
@@ -29,6 +31,7 @@ import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
 import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
 
 import static org.apache.paimon.utils.ThreadUtils.newDaemonThreadFactory;
@@ -49,18 +52,24 @@ public class AsyncPositionOutputStream extends PositionOutputStream {
     private final LinkedBlockingQueue<AsyncEvent> eventQueue;
     private final AtomicReference<Throwable> exception;
     private final Future<?> future;
+    private final AtomicBoolean outputClaimed = new AtomicBoolean();
 
     private int totalBuffers;
     private long position;
     private boolean closed = false;
 
     public AsyncPositionOutputStream(PositionOutputStream out) {
+        this(out, EXECUTOR_SERVICE);
+    }
+
+    @VisibleForTesting
+    AsyncPositionOutputStream(PositionOutputStream out, ExecutorService executor) {
         this.out = out;
         this.bufferQueue = new LinkedBlockingQueue<>();
         this.eventQueue = new LinkedBlockingQueue<>();
         this.exception = new AtomicReference<>();
         this.position = 0;
-        this.future = EXECUTOR_SERVICE.submit(this::execute);
+        this.future = executor.submit(this::execute);
         this.buffer = new FixLenByteArrayOutputStream();
         this.buffer.setBuffer(new byte[BUFFER_SIZE]);
         this.totalBuffers = 1;
@@ -72,6 +81,9 @@ public class AsyncPositionOutputStream extends PositionOutputStream {
     }
 
     private void execute() {
+        if (!outputClaimed.compareAndSet(false, true)) {
+            return;
+        }
         try {
             doWork();
         } catch (Throwable e) {
@@ -100,6 +112,11 @@ public class AsyncPositionOutputStream extends PositionOutputStream {
                     ((FlushEvent) event).latch.countDown();
                 }
             }
+        } catch (InterruptedException | InterruptedIOException e) {
+            if (!(e instanceof SocketTimeoutException)) {
+                Thread.currentThread().interrupt();
+            }
+            throw e;
         } finally {
             out.close();
         }
@@ -126,8 +143,7 @@ public class AsyncPositionOutputStream extends PositionOutputStream {
                         break;
                     }
                 } catch (InterruptedException e) {
-                    sendEndEvent();
-                    Thread.currentThread().interrupt();
+                    cancel(e);
                     throw new RuntimeException(e);
                 }
             }
@@ -188,8 +204,7 @@ public class AsyncPositionOutputStream extends PositionOutputStream {
                 }
                 checkException();
             } catch (InterruptedException e) {
-                sendEndEvent();
-                Thread.currentThread().interrupt();
+                cancel(e);
                 throw new RuntimeException(e);
             }
         }
@@ -206,13 +221,25 @@ public class AsyncPositionOutputStream extends PositionOutputStream {
         try {
             this.future.get();
         } catch (InterruptedException e) {
-            Thread.currentThread().interrupt();
+            cancel(e);
             throw new RuntimeException(e);
         } catch (ExecutionException e) {
             throw new RuntimeException(e);
         }
         this.bufferQueue.clear();
         this.closed = true;
+    }
+
+    private void cancel(InterruptedException interruption) {
+        Thread.currentThread().interrupt();
+        future.cancel(true);
+        if (outputClaimed.compareAndSet(false, true)) {
+            try {
+                out.close();
+            } catch (IOException closeFailure) {
+                interruption.addSuppressed(closeFailure);
+            }
+        }
     }
 
     private void sendEndEvent() {
@@ -223,7 +250,7 @@ public class AsyncPositionOutputStream extends PositionOutputStream {
         try {
             eventQueue.put(event);
         } catch (InterruptedException e) {
-            Thread.currentThread().interrupt();
+            cancel(e);
             throw new RuntimeException(e);
         }
     }

@@ -27,10 +27,13 @@ import org.apache.paimon.data.BinaryRow;
 import org.apache.paimon.data.InternalRow;
 import org.apache.paimon.disk.IOManager;
 import org.apache.paimon.fs.FileIO;
+import org.apache.paimon.fs.Path;
 import org.apache.paimon.index.IndexFileMeta;
 import org.apache.paimon.index.IndexPathFactory;
+import org.apache.paimon.io.CompactIncrement;
 import org.apache.paimon.io.DataFileMeta;
 import org.apache.paimon.io.DataFilePathFactory;
+import org.apache.paimon.io.DataIncrement;
 import org.apache.paimon.manifest.FileEntry;
 import org.apache.paimon.manifest.FileKind;
 import org.apache.paimon.manifest.IndexManifestEntry;
@@ -74,6 +77,7 @@ import org.apache.paimon.table.sink.CommitMessage;
 import org.apache.paimon.table.sink.CommitMessageImpl;
 import org.apache.paimon.table.sink.CommitPreCallback;
 import org.apache.paimon.types.RowType;
+import org.apache.paimon.utils.CompactedChangelogPathResolver;
 import org.apache.paimon.utils.DataFilePathFactories;
 import org.apache.paimon.utils.FileStorePathFactory;
 import org.apache.paimon.utils.IOUtils;
@@ -89,6 +93,8 @@ import org.slf4j.LoggerFactory;
 
 import javax.annotation.Nullable;
 
+import java.io.IOException;
+import java.io.UncheckedIOException;
 import java.util.ArrayList;
 import java.util.Collection;
 import java.util.Collections;
@@ -303,12 +309,129 @@ public class FileStoreCommitImpl implements FileStoreCommit {
                     result.add(committable);
                 } else {
                     commitCallbacks.forEach(callback -> callback.retry(committable));
+                    Snapshot snapshot = latestSnapshot.get();
+                    if (committable.identifier() == snapshot.commitIdentifier()
+                            && (snapshot.commitKind() == CommitKind.APPEND
+                                    || snapshot.commitKind() == CommitKind.OVERWRITE)) {
+                        ManifestCommittable recovery = recoverCompact(committable);
+                        if (recovery != null) {
+                            result.add(recovery);
+                        }
+                    }
                 }
             }
             return result;
         } else {
             // if there is no previous snapshots then nothing should be filtered
             return committables;
+        }
+    }
+
+    @Nullable
+    private ManifestCommittable recoverCompact(ManifestCommittable committable) {
+        List<CommitMessage> messages = new ArrayList<>();
+        Set<Path> outputs = new HashSet<>();
+        DataFilePathFactories dataFactories = new DataFilePathFactories(pathFactory);
+        IndexFilePathFactories indexFactories = new IndexFilePathFactories(pathFactory);
+        for (CommitMessage message : committable.fileCommittables()) {
+            CompactIncrement compact = ((CommitMessageImpl) message).compactIncrement();
+            if (compact.isEmpty()) {
+                continue;
+            }
+            messages.add(
+                    new CommitMessageImpl(
+                            message.partition(),
+                            message.bucket(),
+                            message.totalBuckets(),
+                            DataIncrement.emptyIncrement(),
+                            compact));
+            DataFilePathFactory dataFactory =
+                    dataFactories.get(message.partition(), message.bucket());
+            compact.compactAfter().forEach(file -> outputs.addAll(file.collectFiles(dataFactory)));
+            compact.changelogFiles()
+                    .forEach(file -> outputs.addAll(file.collectFiles(dataFactory)));
+            IndexPathFactory indexFactory =
+                    indexFactories.get(message.partition(), message.bucket());
+            compact.newIndexFiles().forEach(file -> outputs.add(indexFactory.toPath(file)));
+        }
+        if (messages.isEmpty()) {
+            return null;
+        }
+        // An expired or orphan-cleaned output cannot be replayed. Skip the whole identifier,
+        // rather than publishing only some of its buckets. I/O failures must still fail recovery.
+        for (Path output : outputs) {
+            Path physicalPath =
+                    CompactedChangelogPathResolver.resolveCompactedChangelogPath(output);
+            try {
+                if (!fileIO.exists(physicalPath)) {
+                    LOG.warn(
+                            "Skipping compaction recovery for table {}, user {}, identifier {}: output {} is missing",
+                            tableName,
+                            commitUser,
+                            committable.identifier(),
+                            physicalPath);
+                    return null;
+                }
+            } catch (IOException e) {
+                throw new UncheckedIOException(e);
+            }
+        }
+        // The first phase being the latest snapshot does not mean the job died before the
+        // compaction: the compaction may have been rejected by a conflict, e.g. with a concurrent
+        // compaction. Replaying it would then fail on every restore, so only replay it if it
+        // passes conflict detection against the latest snapshot.
+        Optional<RuntimeException> conflict = checkCompactRecoveryConflicts(messages);
+        if (conflict.isPresent()) {
+            LOG.warn(
+                    "Skipping compaction recovery for table {}, user {}, identifier {}: it conflicts with the latest snapshot",
+                    tableName,
+                    commitUser,
+                    committable.identifier(),
+                    conflict.get());
+            return null;
+        }
+        return new CompactRecoveryCommittable(committable, messages);
+    }
+
+    private Optional<RuntimeException> checkCompactRecoveryConflicts(List<CommitMessage> messages) {
+        Snapshot latestSnapshot = snapshotManager.latestSnapshot();
+        if (latestSnapshot == null) {
+            return Optional.empty();
+        }
+        ManifestEntryChanges changes = collectChanges(messages);
+        List<ManifestEntry> deltaFiles = changes.compactTableFiles;
+        List<IndexManifestEntry> indexFiles = changes.compactIndexFiles;
+        List<SimpleFileEntry> baseDataFiles =
+                scanner.readAllEntriesFromChangedPartitions(
+                        latestSnapshot, changedPartitions(deltaFiles, indexFiles));
+        RowIdColumnConflictChecker rowIdColumnConflictChecker = null;
+        if (conflictDetection.hasRowIdCheckFromSnapshot()) {
+            rowIdColumnConflictChecker =
+                    RowIdColumnConflictChecker.fromDataFiles(
+                            schemaManager,
+                            deltaFiles.stream()
+                                    .map(ManifestEntry::file)
+                                    .collect(Collectors.toList()));
+        }
+        return conflictDetection.checkConflicts(
+                latestSnapshot,
+                baseDataFiles,
+                SimpleFileEntry.from(deltaFiles),
+                indexFiles,
+                rowIdColumnConflictChecker,
+                CommitKind.COMPACT);
+    }
+
+    /** Runtime-only marker: the first phase was published, even if empty commits are enabled. */
+    private static class CompactRecoveryCommittable extends ManifestCommittable {
+
+        private CompactRecoveryCommittable(
+                ManifestCommittable original, List<CommitMessage> messages) {
+            super(
+                    original.identifier(),
+                    original.watermark(),
+                    messages,
+                    new HashMap<>(original.properties()));
         }
     }
 
@@ -330,10 +453,11 @@ public class FileStoreCommitImpl implements FileStoreCommit {
         try {
             List<SimpleFileEntry> appendSimpleEntries =
                     SimpleFileEntry.from(changes.appendTableFiles);
-            if (!ignoreEmptyCommit
-                    || !changes.appendTableFiles.isEmpty()
-                    || !changes.appendChangelog.isEmpty()
-                    || !changes.appendIndexFiles.isEmpty()) {
+            if (!(committable instanceof CompactRecoveryCommittable)
+                    && (!ignoreEmptyCommit
+                            || !changes.appendTableFiles.isEmpty()
+                            || !changes.appendChangelog.isEmpty()
+                            || !changes.appendIndexFiles.isEmpty())) {
                 CommitKind commitKind = CommitKind.APPEND;
                 if (appendCommitCheckConflict) {
                     checkAppendFiles = true;
@@ -512,7 +636,7 @@ public class FileStoreCommitImpl implements FileStoreCommit {
         }
 
         try {
-            boolean skipOverwrite = false;
+            boolean skipOverwrite = committable instanceof CompactRecoveryCommittable;
             // partition filter is built from static or dynamic partitions
             PartitionPredicate partitionFilter = null;
             if (partitionType.getFieldCount() > 0 && options.dynamicPartitionOverwrite()) {
@@ -793,8 +917,8 @@ public class FileStoreCommitImpl implements FileStoreCommit {
                     || retryCount >= options.commitMaxRetries()) {
                 String message =
                         String.format(
-                                "Commit failed after %s millis with %s retries, there maybe exist commit conflicts between multiple jobs.",
-                                options.commitTimeout(), retryCount);
+                                "Commit failed for table %s after %s millis with %s retries, there maybe exist commit conflicts between multiple jobs.",
+                                tableName, options.commitTimeout(), retryCount);
                 throw new RuntimeException(message, retryResult.exception);
             }
 
@@ -1188,9 +1312,9 @@ public class FileStoreCommitImpl implements FileStoreCommit {
                     baseManifestList, mergeBeforeManifests, mergeAfterManifests);
             throw new RuntimeException(
                     String.format(
-                            "Exception occurs when preparing snapshot #%d by user %s "
+                            "Exception occurs when preparing snapshot #%d for table %s by user %s "
                                     + "with hash %s and kind %s. Clean up.",
-                            newSnapshotId, commitUser, identifier, commitKind.name()),
+                            newSnapshotId, tableName, commitUser, identifier, commitKind.name()),
                     e);
         }
 
@@ -1204,17 +1328,23 @@ public class FileStoreCommitImpl implements FileStoreCommit {
             success = commitSnapshotImpl(latestSnapshot, newSnapshot, deltaStatistics);
         } catch (Exception e) {
             // commit exception, not sure about the situation and should not clean up the files
-            LOG.warn("Retry commit for exception.", e);
+            LOG.warn(
+                    "Retry commit for exception when committing snapshot #{} for table {} by user {}.",
+                    newSnapshotId,
+                    tableName,
+                    commitUser,
+                    e);
             return RetryCommitResult.forCommitFail(latestSnapshot, baseDataFiles, e, null);
         }
 
         if (!success) {
             long commitTime = (System.currentTimeMillis() - startMillis) / 1000;
             LOG.warn(
-                    "Atomic commit failed for snapshot #{} by user {} "
+                    "Atomic commit failed for snapshot #{} for table {} by user {} "
                             + "with identifier {} and kind {} after {} seconds. "
                             + "Skip clean up and try again.",
                     newSnapshotId,
+                    tableName,
                     commitUser,
                     identifier,
                     commitKind.name(),
@@ -1508,8 +1638,8 @@ public class FileStoreCommitImpl implements FileStoreCommit {
                     || retryCount >= options.commitMaxRetries()) {
                 throw new RuntimeException(
                         String.format(
-                                "Commit failed after %s millis with %s retries, there maybe exist commit conflicts between multiple jobs.",
-                                options.commitTimeout(), retryCount));
+                                "Commit failed for table %s after %s millis with %s retries, there maybe exist commit conflicts between multiple jobs.",
+                                tableName, options.commitTimeout(), retryCount));
             }
 
             retryWaiter.retryWait(retryCount);
@@ -1595,10 +1725,11 @@ public class FileStoreCommitImpl implements FileStoreCommit {
             // we cannot clean up because we can't determine the success
             throw new RuntimeException(
                     String.format(
-                            "Exception occurs when committing snapshot #%d by user %s "
+                            "Exception occurs when committing snapshot #%d for table %s by user %s "
                                     + "with identifier %s and kind %s. "
                                     + "Cannot clean up because we can't determine the success.",
                             newSnapshot.id(),
+                            tableName,
                             newSnapshot.commitUser(),
                             newSnapshot.commitIdentifier(),
                             newSnapshot.commitKind().name()),
