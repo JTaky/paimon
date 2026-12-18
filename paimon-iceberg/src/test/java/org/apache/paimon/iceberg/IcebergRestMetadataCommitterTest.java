@@ -29,8 +29,13 @@ import org.apache.paimon.data.GenericRow;
 import org.apache.paimon.fs.FileIO;
 import org.apache.paimon.fs.Path;
 import org.apache.paimon.fs.local.LocalFileIO;
+import org.apache.paimon.iceberg.metadata.IcebergDataField;
 import org.apache.paimon.iceberg.metadata.IcebergMetadata;
+import org.apache.paimon.iceberg.metadata.IcebergPartitionField;
+import org.apache.paimon.iceberg.metadata.IcebergPartitionSpec;
+import org.apache.paimon.iceberg.metadata.IcebergSchema;
 import org.apache.paimon.iceberg.metadata.IcebergSnapshot;
+import org.apache.paimon.iceberg.metadata.IcebergSnapshotSummary;
 import org.apache.paimon.manifest.ManifestCommittable;
 import org.apache.paimon.options.MemorySize;
 import org.apache.paimon.options.Options;
@@ -40,6 +45,7 @@ import org.apache.paimon.table.FileStoreTable;
 import org.apache.paimon.table.sink.CommitMessage;
 import org.apache.paimon.table.sink.TableCommitImpl;
 import org.apache.paimon.table.sink.TableWriteImpl;
+import org.apache.paimon.types.DataField;
 import org.apache.paimon.types.DataType;
 import org.apache.paimon.types.DataTypes;
 import org.apache.paimon.types.RowType;
@@ -53,6 +59,7 @@ import org.apache.iceberg.PartitionSpec;
 import org.apache.iceberg.Schema;
 import org.apache.iceberg.Table;
 import org.apache.iceberg.TableMetadata;
+import org.apache.iceberg.TableMetadataParser;
 import org.apache.iceberg.TableOperations;
 import org.apache.iceberg.catalog.Namespace;
 import org.apache.iceberg.catalog.TableIdentifier;
@@ -73,6 +80,8 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
 import org.junit.jupiter.api.extension.RegisterExtension;
 import org.junit.jupiter.api.io.TempDir;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 
 import java.io.IOException;
 import java.io.InputStream;
@@ -103,6 +112,7 @@ import java.util.stream.Collectors;
 import static org.apache.paimon.iceberg.IcebergCommitCallback.catalogTableMetadataPath;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.junit.jupiter.api.Assumptions.assumeTrue;
 import static org.mockito.AdditionalAnswers.delegatesTo;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyLong;
@@ -592,7 +602,7 @@ public class IcebergRestMetadataCommitterTest {
         commit.commit(2, write.prepareCommit(true, 2));
 
         // Disable and re-enable Iceberg compatibility, forcing the REST committer down the
-        // updatesForIncorrectBase() -> recreateTable() (drop-and-recreate) path on the next
+        // recreateTable() (drop-and-recreate) path on the next
         // commit, since the base metadata Paimon last wrote is now stale.
         Map<String, String> options = new HashMap<>();
         options.put(IcebergOptions.METADATA_ICEBERG_STORAGE.key(), "disabled");
@@ -766,6 +776,344 @@ public class IcebergRestMetadataCommitterTest {
         assertThat(icebergTable.schemas().size()).isEqualTo(4); // 5 without dedup
 
         ctx.close();
+    }
+
+    @Test
+    public void testCatalogKeepsOnlyRequiredSchemas() throws Exception {
+        FileStoreTable table = createAppendTable("prune_required", retainThreeSnapshots());
+        try (AppendContext ctx = new AppendContext(table)) {
+            ctx.commit(GenericRow.of(1, 10));
+
+            // 20 column additions and an option-only change: 21 new Paimon schemas
+            List<SchemaChange> changes = new ArrayList<>();
+            for (int i = 0; i < 20; i++) {
+                changes.add(SchemaChange.addColumn("c" + i, DataTypes.INT()));
+            }
+            changes.add(SchemaChange.setOption("my.option", "x"));
+            ctx.evolve(changes.toArray(new SchemaChange[0]));
+            ctx.commit(wideRow(2));
+
+            // the intermediate schemas never reach the catalog: placeholder, schema 0, current
+            Table icebergTable =
+                    restCatalog.loadTable(TableIdentifier.of("mydb", "prune_required"));
+            assertThat(icebergTable.schemas()).hasSize(3);
+            assertSnapshotSchemasExist(icebergTable);
+
+            // expires snapshot 1, the last user of schema 0
+            ctx.commit(wideRow(3));
+            ctx.commit(wideRow(4));
+            icebergTable = restCatalog.loadTable(TableIdentifier.of("mydb", "prune_required"));
+            List<Long> snapshotIds = new ArrayList<>();
+            icebergTable.snapshots().forEach(snapshot -> snapshotIds.add(snapshot.snapshotId()));
+            assertThat(snapshotIds).containsExactlyInAnyOrder(2L, 3L, 4L);
+            int expectedSchemas = IcebergRestMetadataCommitter.schemaRemovalSupported() ? 2 : 3;
+            assertThat(icebergTable.schemas()).hasSize(expectedSchemas);
+            assertThat(icebergTable.schemas()).containsKey(0);
+            assertThat(icebergTable.schema().columns()).hasSize(22);
+            assertSnapshotSchemasExist(icebergTable);
+            // field ids 0..21 were assigned, last-column-id never goes below them
+            assertThat(((BaseTable) icebergTable).operations().current().lastColumnId())
+                    .isGreaterThanOrEqualTo(21);
+
+            // the file written with schema 0 is still read through field ids
+            Function<Record, String> toString =
+                    r -> r.get(0) + "," + r.get(1) + "," + r.getField("c19");
+            assertThat(
+                            getIcebergResult(
+                                    TableIdentifier.of("mydb", "prune_required"),
+                                    t -> IcebergGenerics.read(t).build(),
+                                    toString))
+                    .containsExactlyInAnyOrder("1,10,null", "2,20,2", "3,30,3", "4,40,4");
+            assertThat(
+                            getIcebergResult(
+                                    TableIdentifier.of("mydb", "prune_required"),
+                                    t -> IcebergGenerics.read(t).useSnapshot(2).build(),
+                                    toString))
+                    .containsExactlyInAnyOrder("1,10,null", "2,20,2");
+
+            // later commits do not add the old schemas back
+            ctx.commit(wideRow(5));
+            icebergTable = restCatalog.loadTable(TableIdentifier.of("mydb", "prune_required"));
+            assertThat(icebergTable.schemas()).hasSize(expectedSchemas);
+            assertSnapshotSchemasExist(icebergTable);
+        }
+    }
+
+    @Test
+    public void testRecreateAddsOnlyRequiredSchemas() throws Exception {
+        FileStoreTable table = createAppendTable("prune_recreate", Collections.emptyMap());
+        try (AppendContext ctx = new AppendContext(table)) {
+            ctx.commit(GenericRow.of(1, 10));
+            ctx.commit(GenericRow.of(2, 20));
+
+            // disable Iceberg compatibility while the schema changes ten times
+            Map<String, String> options = new HashMap<>();
+            options.put(IcebergOptions.METADATA_ICEBERG_STORAGE.key(), "disabled");
+            ctx.withOptions(options);
+            List<SchemaChange> changes = new ArrayList<>();
+            for (int i = 0; i < 10; i++) {
+                changes.add(SchemaChange.addColumn("d" + i, DataTypes.INT()));
+            }
+            ctx.evolve(changes.toArray(new SchemaChange[0]));
+            ctx.commit(row(3, 10));
+
+            // the catalog no longer matches, so the table is recreated
+            options.put(IcebergOptions.METADATA_ICEBERG_STORAGE.key(), "rest-catalog");
+            ctx.withOptions(options);
+            ctx.commit(row(4, 10));
+
+            Table icebergTable =
+                    restCatalog.loadTable(TableIdentifier.of("mydb", "prune_recreate"));
+            assertThat(icebergTable.currentSnapshot().snapshotId()).isEqualTo(4L);
+            // the placeholder and the current schema only
+            assertThat(icebergTable.schemas()).hasSize(2);
+            assertThat(icebergTable.schema().columns()).hasSize(12);
+            assertSnapshotSchemasExist(icebergTable);
+            assertThat(
+                            getIcebergResult(
+                                    TableIdentifier.of("mydb", "prune_recreate"),
+                                    t -> IcebergGenerics.read(t).build(),
+                                    r -> r.get(0) + "," + r.getField("d9")))
+                    .containsExactlyInAnyOrder("1,null", "2,null", "3,3", "4,4");
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {true, false})
+    @Timeout(60)
+    public void testRejectedSchemaRemovalIsRetriedWithoutIt(boolean badRequest) throws Exception {
+        assumeTrue(IcebergRestMetadataCommitter.schemaRemovalSupported());
+        try (UpdateRelay relay =
+                new UpdateRelay(
+                        restCatalog.properties().get(CatalogProperties.URI), "prune_rejected")) {
+            Map<String, String> options = new HashMap<>(retainThreeSnapshots());
+            options.put(IcebergOptions.REST_CONFIG_PREFIX + CatalogProperties.URI, relay.uri());
+            FileStoreTable table = createAppendTable("prune_rejected", options);
+            try (AppendContext ctx = new AppendContext(table)) {
+                ctx.commit(GenericRow.of(1, 10));
+                ctx.evolve(SchemaChange.addColumn("v2", DataTypes.INT()));
+                ctx.commit(GenericRow.of(2, 20, 2));
+                ctx.commit(GenericRow.of(3, 30, 3));
+
+                // expiring snapshot 1 makes schema 0 removable, and the catalog refuses that
+                relay.begin(badRequest ? Reply.REJECT_REMOVE_SCHEMAS : Reply.FAIL_REMOVE_SCHEMAS);
+                ctx.commit(GenericRow.of(4, 40, 4));
+                assertThat(relay.removeSchemaPosts.get()).isEqualTo(1);
+                assertThat(relay.posts).hasSize(2);
+                Table icebergTable =
+                        restCatalog.loadTable(TableIdentifier.of("mydb", "prune_rejected"));
+                assertThat(icebergTable.currentSnapshot().snapshotId()).isEqualTo(4L);
+                assertThat(icebergTable.schemas()).hasSize(3);
+
+                // pruning stays off for this committer
+                relay.begin(Reply.PASS);
+                ctx.commit(GenericRow.of(5, 50, 5));
+                assertThat(relay.removeSchemaPosts.get()).isZero();
+                assertThat(relay.posts).hasSize(1);
+                icebergTable = restCatalog.loadTable(TableIdentifier.of("mydb", "prune_rejected"));
+                assertThat(icebergTable.currentSnapshot().snapshotId()).isEqualTo(5L);
+                assertThat(
+                                getIcebergResult(
+                                        TableIdentifier.of("mydb", "prune_rejected"),
+                                        t -> IcebergGenerics.read(t).build(),
+                                        Record::toString))
+                        .containsExactlyInAnyOrder(
+                                "Record(1, 10, null)",
+                                "Record(2, 20, 2)",
+                                "Record(3, 30, 3)",
+                                "Record(4, 40, 4)",
+                                "Record(5, 50, 5)");
+            }
+        } finally {
+            RecordingLagReporter.SAMPLES.clear();
+        }
+    }
+
+    @Test
+    public void testPruningCanBeDisabled() throws Exception {
+        Map<String, String> options = new HashMap<>(retainThreeSnapshots());
+        options.put(IcebergOptions.PRUNE_UNUSED_SCHEMAS.key(), "false");
+        FileStoreTable table = createAppendTable("prune_disabled", options);
+        try (AppendContext ctx = new AppendContext(table)) {
+            ctx.commit(GenericRow.of(1, 10));
+            ctx.evolve(SchemaChange.addColumn("v2", DataTypes.INT()));
+            for (int i = 2; i <= 5; i++) {
+                ctx.commit(GenericRow.of(i, i * 10, i));
+            }
+            Table icebergTable =
+                    restCatalog.loadTable(TableIdentifier.of("mydb", "prune_disabled"));
+            // placeholder, the expired snapshot's schema 0 and the current schema
+            assertThat(icebergTable.schemas()).hasSize(3);
+        }
+    }
+
+    @Test
+    public void testSchemaIdsFollowCatalogAssignment() {
+        IcebergSchema a = paimonSchema(3, 0, 1);
+        IcebergSchema b = paimonSchema(7, 0, 1, 2);
+        // the catalog holds a as 1 and b as 2, b is current
+        TableMetadata target =
+                TableMetadataParser.fromJson(
+                        IcebergRestMetadataCommitter.adjustMetadataForRest(
+                                        paimonMetadata(
+                                                Arrays.asList(a, b),
+                                                7,
+                                                Arrays.asList(snapshot(1, 3), snapshot(2, 7))),
+                                        null)
+                                .toJson());
+        assertThat(target.schemasById().keySet()).containsExactlyInAnyOrder(1, 2);
+        assertThat(target.currentSchemaId()).isEqualTo(2);
+
+        // option-only copy of b (8) and a new schema c (9); snapshot 1 expired
+        IcebergSchema bCopy = paimonSchema(8, 0, 1, 2);
+        IcebergSchema c = paimonSchema(9, 0, 2, 3);
+        IcebergMetadata adjusted =
+                IcebergRestMetadataCommitter.adjustMetadataForRest(
+                        paimonMetadata(
+                                Arrays.asList(b, bCopy, c),
+                                9,
+                                Arrays.asList(snapshot(2, 7), snapshot(3, 8), snapshot(4, 9))),
+                        target);
+
+        assertThat(adjusted.schemas()).extracting(IcebergSchema::schemaId).containsExactly(2, 3);
+        assertThat(adjusted.currentSchemaId()).isEqualTo(3);
+        assertThat(adjusted.snapshots())
+                .extracting(IcebergSnapshot::schemaId)
+                .containsExactly(2, 2, 3);
+
+        TableMetadata newMetadata = TableMetadataParser.fromJson(adjusted.toJson());
+        // a is only used by the expired snapshot 1
+        assertThat(IcebergRestMetadataCommitter.unusedSchemaIds(target, newMetadata))
+                .containsExactly(1);
+    }
+
+    private static IcebergSchema paimonSchema(int schemaId, int... fieldIds) {
+        List<IcebergDataField> fields = new ArrayList<>();
+        for (int fieldId : fieldIds) {
+            fields.add(
+                    new IcebergDataField(new DataField(fieldId, "f" + fieldId, DataTypes.INT())));
+        }
+        return new IcebergSchema(schemaId, fields);
+    }
+
+    private static IcebergSnapshot snapshot(long snapshotId, int schemaId) {
+        return new IcebergSnapshot(
+                snapshotId,
+                snapshotId,
+                snapshotId == 1 ? null : snapshotId - 1,
+                snapshotId,
+                IcebergSnapshotSummary.APPEND,
+                "file:/tmp/t/metadata/snap-" + snapshotId + ".avro",
+                schemaId,
+                null,
+                null);
+    }
+
+    private static IcebergMetadata paimonMetadata(
+            List<IcebergSchema> schemas, int currentSchemaId, List<IcebergSnapshot> snapshots) {
+        long currentSnapshotId = snapshots.get(snapshots.size() - 1).snapshotId();
+        return new IcebergMetadata(
+                IcebergMetadata.FORMAT_VERSION_V2,
+                UUID.randomUUID().toString(),
+                "file:/tmp/t",
+                currentSnapshotId,
+                3,
+                schemas,
+                currentSchemaId,
+                Collections.singletonList(new IcebergPartitionSpec(Collections.emptyList())),
+                IcebergPartitionField.FIRST_FIELD_ID - 1,
+                snapshots,
+                currentSnapshotId,
+                null);
+    }
+
+    private static void assertSnapshotSchemasExist(Table icebergTable) {
+        icebergTable
+                .snapshots()
+                .forEach(
+                        snapshot ->
+                                assertThat(icebergTable.schemas())
+                                        .containsKey(snapshot.schemaId()));
+    }
+
+    private static Map<String, String> retainThreeSnapshots() {
+        Map<String, String> options = new HashMap<>();
+        options.put(CoreOptions.SNAPSHOT_NUM_RETAINED_MIN.key(), "3");
+        options.put(CoreOptions.SNAPSHOT_NUM_RETAINED_MAX.key(), "3");
+        return options;
+    }
+
+    private FileStoreTable createAppendTable(String icebergTable, Map<String, String> options)
+            throws Exception {
+        options = new HashMap<>(options);
+        options.put(IcebergOptions.METASTORE_TABLE.key(), icebergTable);
+        RowType rowType =
+                RowType.of(
+                        new DataType[] {DataTypes.INT(), DataTypes.INT()}, new String[] {"k", "v"});
+        return createPaimonTable(
+                rowType, Collections.emptyList(), Collections.emptyList(), -1, "parquet", options);
+    }
+
+    private static GenericRow wideRow(int k) {
+        return row(k, 20);
+    }
+
+    // k, k * 10, then the given number of columns holding k
+    private static GenericRow row(int k, int extraColumns) {
+        GenericRow row = new GenericRow(2 + extraColumns);
+        row.setField(0, k);
+        row.setField(1, k * 10);
+        for (int i = 0; i < extraColumns; i++) {
+            row.setField(2 + i, k);
+        }
+        return row;
+    }
+
+    /** Keeps write and commit of an append table in sync with schema and option changes. */
+    private static class AppendContext implements AutoCloseable {
+        private final String commitUser = UUID.randomUUID().toString();
+        private FileStoreTable table;
+        private TableWriteImpl<?> write;
+        private TableCommitImpl commit;
+        private long seq = 0;
+
+        AppendContext(FileStoreTable table) {
+            this.table = table;
+            this.write = table.newWrite(commitUser);
+            this.commit = table.newCommit(commitUser);
+        }
+
+        void evolve(SchemaChange... changes) throws Exception {
+            SchemaManager schemaManager = new SchemaManager(table.fileIO(), table.location());
+            for (SchemaChange change : changes) {
+                schemaManager.commitChanges(change);
+            }
+            reopen(table.copyWithLatestSchema());
+        }
+
+        void withOptions(Map<String, String> options) throws Exception {
+            reopen(table.copy(options));
+        }
+
+        void commit(GenericRow... rows) throws Exception {
+            for (GenericRow row : rows) {
+                write.write(row);
+            }
+            commit.commit(++seq, write.prepareCommit(false, seq));
+        }
+
+        private void reopen(FileStoreTable newTable) throws Exception {
+            close();
+            table = newTable;
+            write = table.newWrite(commitUser);
+            commit = table.newCommit(commitUser);
+        }
+
+        @Override
+        public void close() throws Exception {
+            write.close();
+            commit.close();
+        }
     }
 
     /** Helper context that keeps write/commit in sync with table schema evolution. */
@@ -1388,7 +1736,7 @@ public class IcebergRestMetadataCommitterTest {
                 ImmutableList.copyOf(icebergTable.snapshots()).size();
 
         // Round 3: a subsequent, un-instrumented commit must succeed normally, proving
-        // checkBase() saw no drift from round 2 and updatesForIncorrectBase() (drop +
+        // checkBase() saw no drift from round 2 and recreateTable() (drop +
         // recreate the whole table) was never triggered.
         write.write(GenericRow.of(2, 21));
         write.compact(BinaryRow.EMPTY_ROW, 0, true);
@@ -1616,7 +1964,9 @@ public class IcebergRestMetadataCommitterTest {
     private enum Reply {
         PASS,
         LOSE_SUCCESS,
-        CONFLICT
+        CONFLICT,
+        REJECT_REMOVE_SCHEMAS,
+        FAIL_REMOVE_SCHEMAS
     }
 
     private static final class UpdatePost {
@@ -1637,6 +1987,7 @@ public class IcebergRestMetadataCommitterTest {
         private final URI upstreamUri;
         private final String updatePathSuffix;
         private final List<UpdatePost> posts = new CopyOnWriteArrayList<>();
+        private final AtomicInteger removeSchemaPosts = new AtomicInteger();
         private volatile Reply reply = Reply.PASS;
 
         private UpdateRelay(String upstreamUri, String tableName) throws IOException {
@@ -1653,6 +2004,7 @@ public class IcebergRestMetadataCommitterTest {
 
         private void begin(Reply newReply) {
             posts.clear();
+            removeSchemaPosts.set(0);
             RecordingLagReporter.SAMPLES.clear();
             reply = newReply;
         }
@@ -1687,6 +2039,19 @@ public class IcebergRestMetadataCommitterTest {
                     return;
                 }
                 byte[] body = ByteStreams.toByteArray(exchange.getRequestBody());
+                if (update && new String(body, StandardCharsets.UTF_8).contains("remove-schemas")) {
+                    removeSchemaPosts.incrementAndGet();
+                    if (currentReply == Reply.REJECT_REMOVE_SCHEMAS
+                            || currentReply == Reply.FAIL_REMOVE_SCHEMAS) {
+                        posts.add(new UpdatePost(exchange));
+                        if (currentReply == Reply.REJECT_REMOVE_SCHEMAS) {
+                            sendError(exchange, 400, "BadRequestException");
+                        } else {
+                            sendError(exchange, 500, "ServiceFailureException");
+                        }
+                        return;
+                    }
+                }
                 upstream =
                         (HttpURLConnection)
                                 upstreamUri
@@ -1954,7 +2319,15 @@ public class IcebergRestMetadataCommitterTest {
             Function<Table, CloseableIterable<Record>> query,
             Function<Record, String> icebergRecordToString)
             throws Exception {
-        Table icebergTable = restCatalog.loadTable(TableIdentifier.of("mydb", "t"));
+        return getIcebergResult(TableIdentifier.of("mydb", "t"), query, icebergRecordToString);
+    }
+
+    private List<String> getIcebergResult(
+            TableIdentifier identifier,
+            Function<Table, CloseableIterable<Record>> query,
+            Function<Record, String> icebergRecordToString)
+            throws Exception {
+        Table icebergTable = restCatalog.loadTable(identifier);
         CloseableIterable<Record> result = query.apply(icebergTable);
         List<String> actual = new ArrayList<>();
         for (Record record : result) {

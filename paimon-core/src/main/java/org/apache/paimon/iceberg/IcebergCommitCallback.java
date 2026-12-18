@@ -20,6 +20,7 @@ package org.apache.paimon.iceberg;
 
 import org.apache.paimon.CoreOptions;
 import org.apache.paimon.Snapshot;
+import org.apache.paimon.annotation.VisibleForTesting;
 import org.apache.paimon.data.BinaryRow;
 import org.apache.paimon.data.GenericArray;
 import org.apache.paimon.data.GenericRow;
@@ -98,7 +99,6 @@ import java.util.Set;
 import java.util.UUID;
 import java.util.function.Function;
 import java.util.stream.Collectors;
-import java.util.stream.IntStream;
 import java.util.stream.Stream;
 
 import static org.apache.paimon.deletionvectors.DeletionVectorsIndexFile.DELETION_VECTORS_INDEX;
@@ -342,10 +342,10 @@ public class IcebergCommitCallback implements CommitCallback, TagCallback {
                             baseMetadataPath,
                             table.name(),
                             e);
-                    createMetadataWithoutBase(snapshotId);
+                    createMetadataWithoutBase(snapshotId, 0);
                 }
             } else {
-                createMetadataWithoutBase(snapshotId);
+                createMetadataWithoutBase(snapshotId, 0);
             }
         } catch (IOException e) {
             throw new UncheckedIOException(e);
@@ -356,7 +356,8 @@ public class IcebergCommitCallback implements CommitCallback, TagCallback {
     // Create metadata afresh
     // -------------------------------------------------------------------------------------
 
-    private void createMetadataWithoutBase(long snapshotId) throws IOException {
+    private void createMetadataWithoutBase(long snapshotId, int lastColumnIdFloor)
+            throws IOException {
         SnapshotReader snapshotReader = table.newSnapshotReader().withSnapshot(snapshotId);
         Snapshot paimonSnapshot = table.snapshotManager().snapshot(snapshotId);
         SchemaCache schemaCache = new SchemaCache();
@@ -381,7 +382,8 @@ public class IcebergCommitCallback implements CommitCallback, TagCallback {
             }
         }
 
-        int schemaId = (int) schemaCache.getLatestSchemaId();
+        TableSchema latestSchema = schemaCache.latest();
+        int schemaId = (int) latestSchema.id();
         IcebergSchema icebergSchema = schemaCache.get(schemaId);
 
         List<IcebergManifestFileMeta> dataManifestFileMetas = new ArrayList<>();
@@ -453,18 +455,15 @@ public class IcebergCommitCallback implements CommitCallback, TagCallback {
 
         String tableUuid = UUID.randomUUID().toString();
 
-        List<IcebergSchema> allSchemas =
-                IntStream.rangeClosed(0, schemaId)
-                        .mapToObj(schemaCache::get)
-                        .collect(Collectors.toList());
+        // the only snapshot emitted here uses the current schema, so no older schema is needed
         IcebergMetadata metadata =
                 new IcebergMetadata(
                         formatVersion,
                         tableUuid,
                         table.location().toString(),
                         snapshotId,
-                        icebergSchema.highestFieldId(),
-                        allSchemas,
+                        lastColumnId(latestSchema, icebergSchema, lastColumnIdFloor),
+                        Collections.singletonList(icebergSchema),
                         schemaId,
                         Collections.singletonList(new IcebergPartitionSpec(partitionFields)),
                         partitionFields.stream()
@@ -629,13 +628,14 @@ public class IcebergCommitCallback implements CommitCallback, TagCallback {
 
         if (!isSameFormatVersion(baseMetadata.formatVersion())) {
             // we need to recreate iceberg metadata if format version changed
-            createMetadataWithoutBase(snapshot.id());
+            createMetadataWithoutBase(snapshot.id(), baseMetadata.lastColumnId());
             return;
         }
 
         // the schema of this commit, used for both manifest headers and table metadata
         SchemaCache schemaCache = new SchemaCache();
-        int schemaId = (int) schemaCache.getLatestSchemaId();
+        TableSchema latestSchema = schemaCache.latest();
+        int schemaId = (int) latestSchema.id();
         IcebergSchema icebergSchema = schemaCache.get(schemaId);
 
         List<IcebergManifestFileMeta> baseManifestFileMetas =
@@ -765,20 +765,11 @@ public class IcebergCommitCallback implements CommitCallback, TagCallback {
         IcebergSnapshotSummary snapshotSummary =
                 computeSnapshotSummary(operation, snapshot, metrics);
 
-        // add new schemas if needed
-        List<IcebergSchema> schemas = baseMetadata.schemas();
-        if (baseMetadata.currentSchemaId() != schemaId) {
-            Preconditions.checkArgument(
-                    schemaId > baseMetadata.currentSchemaId(),
-                    "currentSchemaId{%s} in paimon should be greater than currentSchemaId{%s} in base metadata.",
-                    schemaId,
-                    baseMetadata.currentSchemaId());
-            schemas = new ArrayList<>(schemas);
-            schemas.addAll(
-                    IntStream.rangeClosed(baseMetadata.currentSchemaId() + 1, schemaId)
-                            .mapToObj(schemaCache::get)
-                            .collect(Collectors.toList()));
-        }
+        Preconditions.checkArgument(
+                schemaId >= baseMetadata.currentSchemaId(),
+                "currentSchemaId{%s} in paimon should not be smaller than currentSchemaId{%s} in base metadata.",
+                schemaId,
+                baseMetadata.currentSchemaId());
 
         List<IcebergSnapshot> snapshots = new ArrayList<>(baseMetadata.snapshots());
         snapshots.add(
@@ -823,8 +814,9 @@ public class IcebergCommitCallback implements CommitCallback, TagCallback {
                         baseMetadata.tableUuid(),
                         baseMetadata.location(),
                         snapshotId,
-                        icebergSchema.highestFieldId(),
-                        schemas,
+                        lastColumnId(latestSchema, icebergSchema, baseMetadata.lastColumnId()),
+                        requiredSchemas(
+                                baseMetadata.schemas(), icebergSchema, snapshots, schemaCache::get),
                         schemaId,
                         baseMetadata.partitionSpecs(),
                         baseMetadata.lastPartitionId(),
@@ -859,6 +851,40 @@ public class IcebergCommitCallback implements CommitCallback, TagCallback {
                             "Unsupported metadata committer: " + metadataCommitter.identifier());
             }
         }
+    }
+
+    // Paimon never reuses field ids, so the latest highest field id also covers dropped columns
+    private static int lastColumnId(TableSchema latestSchema, IcebergSchema current, int floor) {
+        return Math.max(floor, Math.max(latestSchema.highestFieldId(), current.highestFieldId()));
+    }
+
+    // Keeps the current schema plus retained snapshots' schemas, reusing base schemas over reads
+    @VisibleForTesting
+    static List<IcebergSchema> requiredSchemas(
+            List<IcebergSchema> baseSchemas,
+            IcebergSchema currentSchema,
+            List<IcebergSnapshot> snapshots,
+            Function<Integer, IcebergSchema> schemaLoader) {
+        Set<Integer> required = new HashSet<>();
+        required.add(currentSchema.schemaId());
+        for (IcebergSnapshot snapshot : snapshots) {
+            required.add(snapshot.schemaId());
+        }
+
+        Map<Integer, IcebergSchema> result = new HashMap<>();
+        for (IcebergSchema schema : baseSchemas) {
+            if (required.contains(schema.schemaId())) {
+                result.put(schema.schemaId(), schema);
+            }
+        }
+        result.put(currentSchema.schemaId(), currentSchema);
+        for (int schemaId : required) {
+            // only reachable for a snapshot whose schema is missing from a hand-edited base
+            result.computeIfAbsent(schemaId, schemaLoader);
+        }
+        return result.values().stream()
+                .sorted(Comparator.comparingInt(IcebergSchema::schemaId))
+                .collect(Collectors.toList());
     }
 
     private interface FileChangesCollector {
@@ -1624,8 +1650,21 @@ public class IcebergCommitCallback implements CommitCallback, TagCallback {
                     });
         }
 
-        private long getLatestSchemaId() {
-            return schemaManager.latest().get().id();
+        @Nullable private TableSchema latest;
+
+        private TableSchema latest() {
+            if (latest == null) {
+                TableSchema schema = schemaManager.latest().get();
+                // seed the cache so the latest schema file is read only once
+                schemas.computeIfAbsent(
+                        schema.id(),
+                        id -> {
+                            checkVariantNotPublishable(schema.logicalRowType());
+                            return IcebergSchema.create(schema);
+                        });
+                latest = schema;
+            }
+            return latest;
         }
     }
 }

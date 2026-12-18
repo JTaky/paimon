@@ -20,9 +20,15 @@ package org.apache.paimon.iceberg;
 
 import org.apache.paimon.CoreOptions;
 import org.apache.paimon.fs.Path;
+import org.apache.paimon.iceberg.metadata.IcebergDataField;
+import org.apache.paimon.iceberg.metadata.IcebergSchema;
+import org.apache.paimon.iceberg.metadata.IcebergSnapshot;
+import org.apache.paimon.iceberg.metadata.IcebergSnapshotSummary;
 import org.apache.paimon.options.Options;
 import org.apache.paimon.table.FileStoreTable;
 import org.apache.paimon.tag.Tag;
+import org.apache.paimon.types.DataField;
+import org.apache.paimon.types.DataTypes;
 import org.apache.paimon.utils.TagManager;
 
 import org.junit.jupiter.api.BeforeEach;
@@ -33,7 +39,11 @@ import org.junit.jupiter.params.provider.MethodSource;
 import org.mockito.Answers;
 
 import java.lang.reflect.Field;
+import java.util.Arrays;
+import java.util.Collections;
+import java.util.List;
 import java.util.Optional;
+import java.util.stream.Collectors;
 import java.util.stream.Stream;
 
 import static org.assertj.core.api.Assertions.assertThat;
@@ -306,5 +316,57 @@ public class IcebergCommitCallbackTest {
                         null,
                         "file:/tmp/paimon/iceberg/mydb") // Defaults to CATALOG_STORAGE
                 );
+    }
+
+    @Test
+    void testRequiredSchemasKeepOnlyCurrentAndRetainedSnapshotSchemas() {
+        List<IcebergSchema> baseSchemas = Arrays.asList(schema(0), schema(1), schema(2), schema(3));
+        // snapshot 7 still uses schema 2, snapshot 8 uses the new current schema 5
+        List<IcebergSnapshot> retained = Arrays.asList(snapshot(7, 2), snapshot(8, 5));
+
+        List<IcebergSchema> required =
+                IcebergCommitCallback.requiredSchemas(
+                        baseSchemas,
+                        schema(5),
+                        retained,
+                        id -> {
+                            throw new AssertionError("unexpected read of schema " + id);
+                        });
+
+        assertThat(required.stream().map(IcebergSchema::schemaId).collect(Collectors.toList()))
+                .containsExactly(2, 5);
+    }
+
+    @Test
+    void testRequiredSchemasLoadsSnapshotSchemaMissingFromBase() {
+        List<IcebergSchema> required =
+                IcebergCommitCallback.requiredSchemas(
+                        Collections.singletonList(schema(4)),
+                        schema(5),
+                        Collections.singletonList(snapshot(9, 3)),
+                        IcebergCommitCallbackTest::schema);
+
+        assertThat(required.stream().map(IcebergSchema::schemaId).collect(Collectors.toList()))
+                .containsExactly(3, 5);
+    }
+
+    private static IcebergSchema schema(int schemaId) {
+        return new IcebergSchema(
+                schemaId,
+                Collections.singletonList(
+                        new IcebergDataField(new DataField(0, "k", DataTypes.INT()))));
+    }
+
+    private static IcebergSnapshot snapshot(long snapshotId, int schemaId) {
+        return new IcebergSnapshot(
+                snapshotId,
+                snapshotId,
+                null,
+                0L,
+                IcebergSnapshotSummary.APPEND,
+                "manifest-list-" + snapshotId,
+                schemaId,
+                null,
+                null);
     }
 }

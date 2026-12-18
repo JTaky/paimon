@@ -95,6 +95,16 @@ public class IcebergOptions {
                             "The number of old metadata files to keep after each table commit. "
                                     + "For rest-catalog, it will keep 1 old metadata at least.");
 
+    public static final ConfigOption<Boolean> PRUNE_UNUSED_SCHEMAS =
+            key("metadata.iceberg.prune-unused-schemas")
+                    .booleanType()
+                    .defaultValue(true)
+                    .withDescription(
+                            "Whether the Iceberg REST committer removes catalog schemas that are "
+                                    + "neither current nor referenced by a retained snapshot. If "
+                                    + "the catalog rejects the removal, the commit is retried "
+                                    + "without it and pruning is disabled until restart.");
+
     public static final ConfigOption<Integer> UNKNOWN_HOST_RETRY_MAX_RETRIES =
             key("metadata.iceberg.unknown-host-retry.max-retries")
                     .intType()
@@ -228,6 +238,10 @@ public class IcebergOptions {
 
     public int previousVersionsMax() {
         return options.get(METADATA_PREVIOUS_VERSIONS_MAX);
+    }
+
+    public boolean pruneUnusedSchemas() {
+        return options.get(PRUNE_UNUSED_SCHEMAS);
     }
 
     /** Where to store Iceberg metadata. */

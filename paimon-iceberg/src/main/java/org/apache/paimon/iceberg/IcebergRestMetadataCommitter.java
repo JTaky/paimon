@@ -56,11 +56,13 @@ import org.slf4j.LoggerFactory;
 
 import javax.annotation.Nullable;
 
+import java.lang.reflect.InvocationTargetException;
+import java.lang.reflect.Method;
 import java.net.UnknownHostException;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.HashMap;
 import java.util.HashSet;
-import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
@@ -81,6 +83,15 @@ public class IcebergRestMetadataCommitter implements IcebergMetadataCommitter {
 
     private static final String REST_CATALOG_NAME = "rest-catalog";
 
+    // schema the catalog creates the table with, kept so the table always has its first schema
+    private static final int INITIAL_SCHEMA_ID = 0;
+
+    private static final String REMOVE_SCHEMAS_UPDATE =
+            "org.apache.iceberg.MetadataUpdate$RemoveSchemas";
+
+    // package-private since Iceberg 1.9 and absent before, so it is looked up at runtime
+    @Nullable private static final Method REMOVE_SCHEMAS = findRemoveSchemas();
+
     private final RESTCatalog restCatalog;
     @Nullable private final RciiRestCommitObserver observer;
     private final String icebergDatabaseName;
@@ -88,6 +99,9 @@ public class IcebergRestMetadataCommitter implements IcebergMetadataCommitter {
     private final IcebergOptions icebergOptions;
     private final int unknownHostMaxRetries;
     private final long unknownHostInitialRetryDelayMillis;
+
+    // cleared for the rest of this committer's life once the catalog rejects a schema removal
+    private boolean pruneUnusedSchemas;
 
     private Table icebergTable;
 
@@ -105,6 +119,13 @@ public class IcebergRestMetadataCommitter implements IcebergMetadataCommitter {
                 unknownHostInitialRetryDelayMillis >= 0,
                 "%s must be non-negative",
                 IcebergOptions.UNKNOWN_HOST_RETRY_INITIAL_DELAY_MILLIS.key());
+
+        pruneUnusedSchemas = icebergOptions.pruneUnusedSchemas();
+        if (pruneUnusedSchemas && REMOVE_SCHEMAS == null) {
+            LOG.info(
+                    "Iceberg on the classpath cannot remove schemas, so unused catalog schemas "
+                            + "are kept.");
+        }
 
         Identifier identifier = Preconditions.checkNotNull(table.catalogEnvironment().identifier());
         String icebergDatabase = options.get(IcebergOptions.METASTORE_DATABASE);
@@ -207,85 +228,106 @@ public class IcebergRestMetadataCommitter implements IcebergMetadataCommitter {
     private void commitMetadataImpl(
             IcebergMetadata newIcebergMetadata, @Nullable IcebergMetadata baseIcebergMetadata) {
 
-        newIcebergMetadata = adjustMetadataForRest(newIcebergMetadata);
-        TableMetadata newMetadata = TableMetadataParser.fromJson(newIcebergMetadata.toJson());
-
-        // updates to be committed
-        TableMetadata.Builder updateBuilder;
+        // provisional schema ids, only used to create the table and to check the base
+        TableMetadata newMetadata = toRestMetadata(newIcebergMetadata, null);
 
         // create database if not exist
         if (!databaseExists()) {
             createDatabase();
         }
 
+        TableMetadata base;
+        boolean isNewTable;
         try {
             if (!tableExists()) {
                 LOG.info("Table {} does not exist, create it.", icebergTableIdentifier);
                 icebergTable = createTable(newMetadata);
-                updateBuilder =
-                        updatesForCorrectBase(
-                                ((BaseTable) icebergTable).operations().current(),
-                                newMetadata,
-                                true);
+                base = ((BaseTable) icebergTable).operations().current();
+                isNewTable = true;
             } else {
                 icebergTable = getTable();
+                base = ((BaseTable) icebergTable).operations().current();
 
-                TableMetadata metadata = ((BaseTable) icebergTable).operations().current();
-
-                if (metadata.currentSnapshot() == null) {
+                if (base.currentSnapshot() == null) {
                     // Table exists in the REST catalog but has no snapshots yet. This happens
                     // when a previous createTable() or recreateTable() succeeded but the
                     // subsequent commit() failed (e.g. network error, REST server timeout).
                     // Treat it as a new table — populate schemas, partition spec, and the
                     // current snapshot from scratch WITHOUT dropping and recreating the table.
-                    // Routing through updatesForIncorrectBase would call recreateTable(), which
-                    // on a repeated commit failure would create an infinite drop+create loop.
+                    // Routing through recreateTable() would, on a repeated commit failure,
+                    // create an infinite drop+create loop.
                     LOG.info(
                             "Iceberg table {} exists but has no snapshots, treating as new table.",
                             icebergTableIdentifier);
-                    updateBuilder = updatesForCorrectBase(metadata, newMetadata, true);
+                    isNewTable = true;
+                } else if (checkBase(base, newMetadata, baseIcebergMetadata)) {
+                    LOG.info("create updates with base metadata.");
+                    isNewTable = false;
                 } else {
-                    boolean withBase = checkBase(metadata, newMetadata, baseIcebergMetadata);
-                    if (withBase) {
-                        LOG.info("create updates with base metadata.");
-                        updateBuilder = updatesForCorrectBase(metadata, newMetadata, false);
-                    } else {
-                        LOG.info(
-                                "create updates without base metadata. currentSnapshotId for base metadata: {}, for new metadata:{}",
-                                metadata.currentSnapshot().snapshotId(),
-                                newMetadata.currentSnapshot() != null
-                                        ? newMetadata.currentSnapshot().snapshotId()
-                                        : "No snapshot");
-                        updateBuilder = updatesForIncorrectBase(newMetadata);
-                    }
+                    LOG.info(
+                            "create updates without base metadata. currentSnapshotId for base metadata: {}, for new metadata:{}",
+                            base.currentSnapshot().snapshotId(),
+                            newMetadata.currentSnapshot() != null
+                                    ? newMetadata.currentSnapshot().snapshotId()
+                                    : "No snapshot");
+                    LOG.info("the base metadata is incorrect, we'll recreate the iceberg table.");
+                    icebergTable = recreateTable(newMetadata);
+                    base = ((BaseTable) icebergTable).operations().current();
+                    isNewTable = true;
                 }
             }
+            // final schema ids: the ids the catalog assigns when these schemas are added to base
+            newMetadata = toRestMetadata(newIcebergMetadata, base);
         } catch (Exception e) {
             throw new RuntimeException(
                     "Fail to create table or get table: " + icebergTableIdentifier, e);
         }
 
-        TableMetadata updatedForCommit = updateBuilder.build();
+        Set<Integer> schemaIdsToRemove =
+                pruneUnusedSchemas && !isNewTable && REMOVE_SCHEMAS != null
+                        ? unusedSchemaIds(base, newMetadata)
+                        : Collections.emptySet();
+        TableMetadata updatedForCommit =
+                updatesForCorrectBase(base, newMetadata, isNewTable, schemaIdsToRemove).build();
 
-        if (LOG.isDebugEnabled()) {
-            LOG.debug("updates:{}", updatesToString(updatedForCommit.changes()));
+        if (removesSchemas(updatedForCommit)) {
+            try {
+                commitUpdates(base, updatedForCommit, newMetadata.currentSnapshot());
+                return;
+            } catch (CommitFailedException e) {
+                // a concurrent change, not a rejection of the schema removal
+                logCommitRejected(updatedForCommit, e);
+                return;
+            } catch (Exception e) {
+                if (hasUnknownHostCause(e)) {
+                    throw new RuntimeException(
+                            "Fail to commit metadata to rest catalog for table: "
+                                    + icebergTableIdentifier,
+                            e);
+                }
+                pruneUnusedSchemas = false;
+                LOG.warn(
+                        "Iceberg REST catalog failed a commit that removes schemas {} from table "
+                                + "{}; retrying without removing schemas, and no longer removing "
+                                + "schemas from this table until restart.",
+                        schemaIdsToRemove,
+                        icebergTableIdentifier,
+                        e);
+                updatedForCommit =
+                        updatesForCorrectBase(base, newMetadata, isNewTable, Collections.emptySet())
+                                .build();
+            }
         }
 
         try {
-            TableOperations operations = ((BaseTable) icebergTable).operations();
-            TableMetadata base = operations.current();
-            if (observer == null) {
-                operations.commit(base, updatedForCommit);
-            } else {
-                observer.commit(operations, base, updatedForCommit, newMetadata.currentSnapshot());
-            }
+            commitUpdates(base, updatedForCommit, newMetadata.currentSnapshot());
         } catch (CommitStateUnknownException e) {
             // The REST catalog returned an ambiguous response (e.g. HTTP 500/502/504) and we
             // cannot tell from the exception alone whether the commit was actually applied.
             // Whether or not it landed, the next commit attempt reloads the table fresh from the
             // REST catalog and runs checkBase() against that live state: if this commit landed,
             // the base matches and the next commit proceeds normally; if it didn't, checkBase()
-            // detects the drift and updatesForIncorrectBase() drops and recreates the table with
+            // detects the drift and recreateTable() drops and recreates the table with
             // a single snapshot that reflects the current live file set. Either way this
             // self-heals on its own, so there's nothing to gain by crashing the job over it here.
             LOG.warn(
@@ -297,22 +339,7 @@ public class IcebergRestMetadataCommitter implements IcebergMetadataCommitter {
                             : updatedForCommit.currentSnapshot().snapshotId(),
                     e);
         } catch (CommitFailedException e) {
-            // The REST catalog rejected our compare-and-swap because the table moved between our
-            // read of the base metadata and this commit. Unlike the ambiguous case above this is
-            // unambiguous -- CommitFailedException implements Iceberg's CleanableFailure, so
-            // nothing landed server-side -- and it self-heals identically: the next commit reloads
-            // the table and checkBase() either matches or lets updatesForIncorrectBase() recreate
-            // it from the live file set. Paimon's own core commit already durably applied the
-            // write, so only the Iceberg mirror lags, by one commit. Not worth failing a job that
-            // may be mirroring thousands of tables.
-            LOG.warn(
-                    "Commit to rest catalog was rejected for snapshot {} because the table "
-                            + "changed concurrently; not crashing the job, the next commit "
-                            + "attempt will self-heal via checkBase().",
-                    updatedForCommit.currentSnapshot() == null
-                            ? null
-                            : updatedForCommit.currentSnapshot().snapshotId(),
-                    e);
+            logCommitRejected(updatedForCommit, e);
         } catch (Exception e) {
             throw new RuntimeException(
                     "Fail to commit metadata to rest catalog for table: " + icebergTableIdentifier,
@@ -320,14 +347,49 @@ public class IcebergRestMetadataCommitter implements IcebergMetadataCommitter {
         }
     }
 
+    private void commitUpdates(
+            TableMetadata base, TableMetadata updatedForCommit, @Nullable Snapshot candidate) {
+        if (LOG.isDebugEnabled()) {
+            LOG.debug("updates:{}", updatesToString(updatedForCommit.changes()));
+        }
+        TableOperations operations = ((BaseTable) icebergTable).operations();
+        if (observer == null) {
+            operations.commit(base, updatedForCommit);
+        } else {
+            observer.commit(operations, base, updatedForCommit, candidate);
+        }
+    }
+
+    private void logCommitRejected(TableMetadata updatedForCommit, CommitFailedException e) {
+        // The REST catalog rejected our compare-and-swap because the table moved between our
+        // read of the base metadata and this commit. Unlike the ambiguous case above this is
+        // unambiguous -- CommitFailedException implements Iceberg's CleanableFailure, so
+        // nothing landed server-side -- and it self-heals identically: the next commit reloads
+        // the table and checkBase() either matches or lets recreateTable() recreate
+        // it from the live file set. Paimon's own core commit already durably applied the
+        // write, so only the Iceberg mirror lags, by one commit. Not worth failing a job that
+        // may be mirroring thousands of tables.
+        LOG.warn(
+                "Commit to rest catalog was rejected for snapshot {} because the table "
+                        + "changed concurrently; not crashing the job, the next commit "
+                        + "attempt will self-heal via checkBase().",
+                updatedForCommit.currentSnapshot() == null
+                        ? null
+                        : updatedForCommit.currentSnapshot().snapshotId(),
+                e);
+    }
+
     private TableMetadata.Builder updatesForCorrectBase(
-            TableMetadata base, TableMetadata newMetadata, boolean isNewTable) {
+            TableMetadata base,
+            TableMetadata newMetadata,
+            boolean isNewTable,
+            Set<Integer> schemaIdsToRemove) {
         TableMetadata.Builder updateBuilder = TableMetadata.buildFrom(base);
 
-        int schemaId = icebergTable.schema().schemaId();
+        int schemaId = base.currentSchemaId();
         if (isNewTable) {
             Preconditions.checkArgument(
-                    schemaId == 0,
+                    schemaId == INITIAL_SCHEMA_ID,
                     "the schema id for newly created iceberg table should be 0, but is %s",
                     schemaId);
             // add all schemas
@@ -340,20 +402,13 @@ public class IcebergRestMetadataCommitter implements IcebergMetadataCommitter {
             addNewSnapshot(newMetadata.currentSnapshot(), updateBuilder);
 
         } else {
-            // add new schema if needed
-            Preconditions.checkArgument(
-                    newMetadata.currentSchemaId() >= schemaId,
-                    "the new metadata has correct base, but the schemaId(%s) in iceberg table "
-                            + "is greater than currentSchemaId(%s) in new metadata.",
-                    schemaId,
-                    newMetadata.currentSchemaId());
-            if (newMetadata.currentSchemaId() != schemaId) {
-                addAndSetCurrentSchema(
-                        newMetadata.schemas().stream()
-                                .filter(schema -> schema.schemaId() > schemaId)
-                                .collect(Collectors.toList()),
-                        newMetadata.currentSchemaId(),
-                        updateBuilder);
+            // add the schemas the catalog does not have yet, their ids were aligned with base
+            List<Schema> newSchemas =
+                    newMetadata.schemas().stream()
+                            .filter(schema -> !base.schemasById().containsKey(schema.schemaId()))
+                            .collect(Collectors.toList());
+            if (!newSchemas.isEmpty() || newMetadata.currentSchemaId() != schemaId) {
+                addAndSetCurrentSchema(newSchemas, newMetadata.currentSchemaId(), updateBuilder);
             }
 
             // add snapshot
@@ -361,26 +416,20 @@ public class IcebergRestMetadataCommitter implements IcebergMetadataCommitter {
 
             // remove snapshots not in new metadata
             Set<Long> snapshotIdsToRemove = new HashSet<>();
-            icebergTable
-                    .snapshots()
-                    .forEach(snapshot -> snapshotIdsToRemove.add(snapshot.snapshotId()));
+            base.snapshots().forEach(snapshot -> snapshotIdsToRemove.add(snapshot.snapshotId()));
             Set<Long> snapshotIdsInNewMetadata =
                     newMetadata.snapshots().stream()
                             .map(Snapshot::snapshotId)
                             .collect(Collectors.toSet());
             snapshotIdsToRemove.removeAll(snapshotIdsInNewMetadata);
             removeSnapshots(snapshotIdsToRemove, updateBuilder);
+
+            // must follow setCurrentSchema, the current schema cannot be removed
+            removeSchemas(schemaIdsToRemove, updateBuilder);
         }
 
         updateProperties(updateBuilder);
         return updateBuilder;
-    }
-
-    private TableMetadata.Builder updatesForIncorrectBase(TableMetadata newMetadata) {
-        LOG.info("the base metadata is incorrect, we'll recreate the iceberg table.");
-        icebergTable = recreateTable(newMetadata);
-        return updatesForCorrectBase(
-                ((BaseTable) icebergTable).operations().current(), newMetadata, true);
     }
 
     private RESTCatalog initRestCatalog(Map<String, String> restConfigs, Configuration conf) {
@@ -537,6 +586,70 @@ public class IcebergRestMetadataCommitter implements IcebergMetadataCommitter {
         update.removeSnapshots(snapshotIds);
     }
 
+    // remove schemas recorded in table metadata, skipped if this Iceberg version cannot
+    private void removeSchemas(Set<Integer> schemaIds, TableMetadata.Builder update) {
+        if (schemaIds.isEmpty() || REMOVE_SCHEMAS == null) {
+            return;
+        }
+        try {
+            REMOVE_SCHEMAS.invoke(update, schemaIds);
+        } catch (IllegalAccessException | InvocationTargetException e) {
+            LOG.warn(
+                    "Cannot remove schemas {} from Iceberg table {}, keeping them.",
+                    schemaIds,
+                    icebergTableIdentifier,
+                    e instanceof InvocationTargetException ? e.getCause() : e);
+        }
+    }
+
+    @Nullable
+    private static Method findRemoveSchemas() {
+        try {
+            Method method =
+                    TableMetadata.Builder.class.getDeclaredMethod("removeSchemas", Iterable.class);
+            method.setAccessible(true);
+            return method;
+        } catch (NoSuchMethodException | RuntimeException e) {
+            return null;
+        }
+    }
+
+    @VisibleForTesting
+    static boolean schemaRemovalSupported() {
+        return REMOVE_SCHEMAS != null;
+    }
+
+    private static boolean removesSchemas(TableMetadata metadata) {
+        return metadata.changes().stream()
+                .anyMatch(update -> update.getClass().getName().equals(REMOVE_SCHEMAS_UPDATE));
+    }
+
+    // catalog schemas that are neither current, in the new metadata, nor used by a kept snapshot
+    @VisibleForTesting
+    static Set<Integer> unusedSchemaIds(TableMetadata base, TableMetadata newMetadata) {
+        Set<Integer> keep = new HashSet<>();
+        keep.add(INITIAL_SCHEMA_ID);
+        keep.add(newMetadata.currentSchemaId());
+        newMetadata.schemas().forEach(schema -> keep.add(schema.schemaId()));
+        Set<Long> keptSnapshotIds = new HashSet<>();
+        for (Snapshot snapshot : newMetadata.snapshots()) {
+            keptSnapshotIds.add(snapshot.snapshotId());
+            if (snapshot.schemaId() != null) {
+                keep.add(snapshot.schemaId());
+            }
+        }
+        for (Snapshot snapshot : base.snapshots()) {
+            if (keptSnapshotIds.contains(snapshot.snapshotId()) && snapshot.schemaId() != null) {
+                keep.add(snapshot.schemaId());
+            }
+        }
+
+        Set<Integer> unused = new HashSet<>();
+        base.schemas().forEach(schema -> unused.add(schema.schemaId()));
+        unused.removeAll(keep);
+        return unused;
+    }
+
     // add schemas and set the current schema id
     private void addAndSetCurrentSchema(
             List<Schema> schemas, int currentSchemaId, TableMetadata.Builder update) {
@@ -648,140 +761,105 @@ public class IcebergRestMetadataCommitter implements IcebergMetadataCommitter {
                 == newMetadata.currentSnapshot().snapshotId() - 1;
     }
 
-    private IcebergMetadata adjustMetadataForRest(IcebergMetadata newIcebergMetadata) {
-        // --- Why we shift schema IDs by +1 ---
+    private static TableMetadata toRestMetadata(
+            IcebergMetadata newIcebergMetadata, @Nullable TableMetadata target) {
+        return TableMetadataParser.fromJson(
+                adjustMetadataForRest(newIcebergMetadata, target).toJson());
+    }
+
+    /**
+     * Renumbers Paimon's schemas to the ids the catalog assigns when they are added to {@code
+     * target}, or to a freshly created table when {@code target} is null.
+     */
+    @VisibleForTesting
+    static IcebergMetadata adjustMetadataForRest(
+            IcebergMetadata newIcebergMetadata, @Nullable TableMetadata target) {
+        // --- Why schema IDs are renumbered ---
         // When we create an Iceberg table via the REST catalog, we register it with
-        // an empty schema that occupies schema ID 0. Paimon's own schema IDs start
-        // at 0 as well, so we shift every Paimon schema ID by +1 to avoid colliding
-        // with that placeholder.
+        // a placeholder schema that occupies schema ID 0. TableMetadata.Builder.addSchema()
+        // ignores the ID of the schema it is given: it reuses the ID of an identical schema
+        // or assigns max(existing IDs) + 1. Paimon only publishes the schemas Iceberg still
+        // needs, so Paimon's IDs have gaps and cannot be shifted onto the catalog's IDs.
+        // Instead we replay the catalog's ID assignment against the target metadata, so
+        // setCurrentSchema() and every snapshot's schema-id refer to the catalog's IDs.
         //
         // --- Why we deduplicate schemas ---
         // Option-only alterTable calls in Paimon (e.g. changing table properties
         // like metadata.iceberg.* settings) increment Paimon's internal schema
-        // version without modifying the column definitions. This means Paimon can
-        // accumulate multiple schema versions (e.g. IDs 0, 1, 2, 3) that all have
-        // identical field lists.
-        //
-        // When these schemas are forwarded to Iceberg, addAndSetCurrentSchema()
-        // calls TableMetadata.Builder.addSchema() for each one. Iceberg internally
-        // deduplicates identical schemas via its sameSchema() check — it keeps only
-        // the first occurrence and silently drops duplicates. So if schemas 1, 2, 3
-        // all have the same fields, Iceberg keeps only schema 1.
-        //
-        // By deduplicating here (using IcebergDataField.equals() which compares id,
-        // name, required, type, and doc), we keep only unique schemas and build a
-        // remap table so that currentSchemaId and snapshot schemaId references point
-        // to the surviving schema's ID. The downstream metadata is then internally
-        // consistent with what Iceberg catalog will actually store.
+        // version without modifying the column definitions, so several Paimon schemas
+        // can have identical field lists. Iceberg keeps only the first of identical
+        // schemas, so we keep only unique schemas and remap currentSchemaId and snapshot
+        // schemaId references to the surviving schema's ID.
 
-        // Step 1 — Shift and convert: produce Iceberg Schema objects so we can call
-        // sameSchema() in the dedup step.
-        List<IcebergSchema> shiftedIcebergSchemas =
-                newIcebergMetadata.schemas().stream()
-                        .map(s -> new IcebergSchema(s.schemaId() + 1, s.fields()))
-                        .collect(Collectors.toList());
-        int shiftedCurrentSchemaId = newIcebergMetadata.currentSchemaId() + 1;
-        // Build a temporary IcebergMetadata with shifted IDs to obtain Iceberg Schema objects.
-        IcebergMetadata shiftedForConversion =
-                new IcebergMetadata(
-                        newIcebergMetadata.formatVersion(),
-                        newIcebergMetadata.tableUuid(),
-                        newIcebergMetadata.location(),
-                        newIcebergMetadata.currentSnapshotId(),
-                        newIcebergMetadata.lastColumnId(),
-                        shiftedIcebergSchemas,
-                        shiftedCurrentSchemaId,
-                        newIcebergMetadata.partitionSpecs(),
-                        newIcebergMetadata.lastPartitionId(),
-                        newIcebergMetadata.snapshots().stream()
-                                .map(
-                                        s ->
-                                                new IcebergSnapshot(
-                                                        s.sequenceNumber(),
-                                                        s.snapshotId(),
-                                                        s.parentSnapshotId(),
-                                                        s.timestampMs(),
-                                                        s.summary(),
-                                                        s.manifestList(),
-                                                        s.schemaId() + 1,
-                                                        s.firstRowId(),
-                                                        s.addedRows()))
-                                .collect(Collectors.toList()),
-                        newIcebergMetadata.currentSnapshotId(),
-                        newIcebergMetadata.refs());
-        TableMetadata shiftedTableMetadata =
-                TableMetadataParser.fromJson(shiftedForConversion.toJson());
-        Map<Integer, IcebergSchema> shiftedById =
-                shiftedIcebergSchemas.stream()
-                        .collect(Collectors.toMap(IcebergSchema::schemaId, s -> s));
+        // Step 1 — Convert: produce Iceberg Schema objects so we can call sameSchema().
+        TableMetadata paimonMetadata = TableMetadataParser.fromJson(newIcebergMetadata.toJson());
+        Map<Integer, Schema> paimonSchemas = paimonMetadata.schemasById();
 
-        // Step 2 — Deduplicate using sameSchema(): keeps first occurrence (insertion order
-        // preserved by LinkedHashMap), remaps duplicates to the surviving schema ID.
-        // Maps each shifted schema ID → the surviving (deduped) schema ID (before renumbering).
-        LinkedHashMap<Integer, Schema> survivingById = new LinkedHashMap<>();
-        Map<Integer, Integer> schemaIdRemap = new HashMap<>();
-
-        for (Schema schema : shiftedTableMetadata.schemas()) {
-            int shiftedId = schema.schemaId();
-            Integer survivingId =
-                    survivingById.keySet().stream()
-                            .filter(sid -> survivingById.get(sid).sameSchema(schema))
-                            .findFirst()
-                            .orElse(null);
-            if (survivingId != null) {
-                // Duplicate: remap this ID to the first schema with the same structure
-                schemaIdRemap.put(shiftedId, survivingId);
-            } else {
-                // First occurrence: keep it
-                survivingById.put(shiftedId, schema);
-                schemaIdRemap.put(shiftedId, shiftedId);
+        // Step 2 — Deduplicate, keeping the first occurrence of each structure.
+        List<IcebergSchema> uniqueSchemas = new ArrayList<>();
+        List<Schema> uniqueIcebergSchemas = new ArrayList<>();
+        Map<Integer, Integer> paimonIdToUnique = new HashMap<>();
+        for (IcebergSchema icebergSchema : newIcebergMetadata.schemas()) {
+            Schema schema = paimonSchemas.get(icebergSchema.schemaId());
+            int index = -1;
+            for (int i = 0; i < uniqueIcebergSchemas.size(); i++) {
+                if (uniqueIcebergSchemas.get(i).sameSchema(schema)) {
+                    index = i;
+                    break;
+                }
             }
+            if (index < 0) {
+                index = uniqueSchemas.size();
+                uniqueSchemas.add(icebergSchema);
+                uniqueIcebergSchemas.add(schema);
+            }
+            paimonIdToUnique.put(icebergSchema.schemaId(), index);
         }
 
-        // Step 2 — Renumber: after dedup, there may be gaps in the schema ID sequence
-        // (e.g. [1, 2, 4] when schema 3 was deduped into 2). Iceberg's addSchema() assigns
-        // IDs sequentially as max(existing) + 1, so it would produce [1, 2, 3] — not [1, 2, 4].
-        // Calling setCurrentSchema(4) would then fail with "unknown schema: 4".
-        // We renumber the surviving schemas to 1, 2, 3, ... and update the remap table so
-        // that currentSchemaId and snapshot schemaId references stay consistent.
-        Map<Integer, Integer> renumberMap = new HashMap<>(); // old deduped ID → new sequential ID
-        int nextId = 1;
+        // Step 3 — Assign the IDs the catalog will give each unique schema, in order.
+        List<Schema> catalogSchemas = new ArrayList<>();
+        int catalogCurrentSchemaId;
+        if (target == null) {
+            catalogSchemas.add(new Schema(INITIAL_SCHEMA_ID, Collections.emptyList()));
+            catalogCurrentSchemaId = INITIAL_SCHEMA_ID;
+        } else {
+            catalogSchemas.addAll(target.schemas());
+            catalogCurrentSchemaId = target.currentSchemaId();
+        }
         List<IcebergSchema> schemas = new ArrayList<>();
-        for (int survivingId : survivingById.keySet()) {
-            renumberMap.put(survivingId, nextId);
-            schemas.add(new IcebergSchema(nextId, shiftedById.get(survivingId).fields()));
-            nextId++;
+        Map<Integer, Integer> paimonIdToCatalog = new HashMap<>();
+        int[] uniqueToCatalog = new int[uniqueSchemas.size()];
+        for (int i = 0; i < uniqueSchemas.size(); i++) {
+            Schema schema = uniqueIcebergSchemas.get(i);
+            int catalogId = reuseOrCreateSchemaId(catalogSchemas, catalogCurrentSchemaId, schema);
+            if (catalogSchemas.stream().noneMatch(s -> s.schemaId() == catalogId)) {
+                catalogSchemas.add(
+                        new Schema(catalogId, schema.columns(), schema.identifierFieldIds()));
+            }
+            uniqueToCatalog[i] = catalogId;
+            schemas.add(new IcebergSchema(catalogId, uniqueSchemas.get(i).fields()));
         }
-        // Apply renumbering on top of the dedup remap
-        schemaIdRemap.replaceAll((k, dedupedId) -> renumberMap.get(dedupedId));
+        paimonIdToUnique.forEach(
+                (paimonId, index) -> paimonIdToCatalog.put(paimonId, uniqueToCatalog[index]));
 
-        // 3. Remap currentSchemaId through dedup + renumber
-        int currentSchemaId =
-                schemaIdRemap.getOrDefault(
-                        newIcebergMetadata.currentSchemaId() + 1,
-                        newIcebergMetadata.currentSchemaId() + 1);
+        int currentSchemaId = paimonIdToCatalog.get(newIcebergMetadata.currentSchemaId());
 
-        // Remap snapshot schema references so they point to surviving schema IDs
+        // Remap snapshot schema references so they point to the catalog's schema IDs
         List<IcebergSnapshot> snapshots =
                 newIcebergMetadata.snapshots().stream()
                         .map(
-                                snapshot -> {
-                                    int shiftedSnapshotSchemaId = snapshot.schemaId() + 1;
-                                    int remappedSchemaId =
-                                            schemaIdRemap.getOrDefault(
-                                                    shiftedSnapshotSchemaId,
-                                                    shiftedSnapshotSchemaId);
-                                    return new IcebergSnapshot(
-                                            snapshot.sequenceNumber(),
-                                            snapshot.snapshotId(),
-                                            snapshot.parentSnapshotId(),
-                                            snapshot.timestampMs(),
-                                            snapshot.summary(),
-                                            snapshot.manifestList(),
-                                            remappedSchemaId,
-                                            snapshot.firstRowId(),
-                                            snapshot.addedRows());
-                                })
+                                snapshot ->
+                                        new IcebergSnapshot(
+                                                snapshot.sequenceNumber(),
+                                                snapshot.snapshotId(),
+                                                snapshot.parentSnapshotId(),
+                                                snapshot.timestampMs(),
+                                                snapshot.summary(),
+                                                snapshot.manifestList(),
+                                                paimonIdToCatalog.getOrDefault(
+                                                        snapshot.schemaId(), currentSchemaId),
+                                                snapshot.firstRowId(),
+                                                snapshot.addedRows()))
                         .collect(Collectors.toList());
 
         return new IcebergMetadata(
@@ -797,6 +875,20 @@ public class IcebergRestMetadataCommitter implements IcebergMetadataCommitter {
                 snapshots,
                 newIcebergMetadata.currentSnapshotId(),
                 newIcebergMetadata.refs());
+    }
+
+    // mirrors TableMetadata.Builder#reuseOrCreateNewSchemaId
+    private static int reuseOrCreateSchemaId(
+            List<Schema> catalogSchemas, int currentSchemaId, Schema newSchema) {
+        int newSchemaId = currentSchemaId;
+        for (Schema schema : catalogSchemas) {
+            if (schema.sameSchema(newSchema)) {
+                return schema.schemaId();
+            } else if (schema.schemaId() >= newSchemaId) {
+                newSchemaId = schema.schemaId() + 1;
+            }
+        }
+        return newSchemaId;
     }
 
     private static String updateToString(MetadataUpdate update) {
@@ -819,6 +911,8 @@ public class IcebergRestMetadataCommitter implements IcebergMetadataCommitter {
         } else if (update instanceof MetadataUpdate.SetCurrentSchema) {
             return String.format(
                     "SetCurrentSchema(%s)", ((MetadataUpdate.SetCurrentSchema) update).schemaId());
+        } else if (update.getClass().getName().equals(REMOVE_SCHEMAS_UPDATE)) {
+            return "RemoveSchemas";
         } else if (update instanceof MetadataUpdate.SetProperties) {
             return String.format(
                     "SetProperties(%s)", ((MetadataUpdate.SetProperties) update).updated());

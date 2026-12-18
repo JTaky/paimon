@@ -544,6 +544,107 @@ public class IcebergCompatibilityTest {
         commit.close();
     }
 
+    @Test
+    public void testOnlyRequiredSchemasArePublished() throws Exception {
+        RowType rowType =
+                RowType.of(
+                        new DataType[] {DataTypes.INT(), DataTypes.INT()}, new String[] {"k", "v"});
+        Map<String, String> options = new HashMap<>();
+        options.put(CoreOptions.SNAPSHOT_NUM_RETAINED_MIN.key(), "3");
+        options.put(CoreOptions.SNAPSHOT_NUM_RETAINED_MAX.key(), "3");
+        // append-only, so the file written with schema 0 stays live
+        FileStoreTable table =
+                createPaimonTable(
+                        rowType, Collections.emptyList(), Collections.emptyList(), -1, options);
+
+        String commitUser = UUID.randomUUID().toString();
+        TableWriteImpl<?> write = table.newWrite(commitUser);
+        TableCommitImpl commit = table.newCommit(commitUser);
+        write.write(GenericRow.of(1, 10));
+        commit.commit(1, write.prepareCommit(false, 1));
+
+        // schemas 1..13: v2 (field 2), ten option-only changes, v3 (field 3), drop v3
+        SchemaManager schemaManager = new SchemaManager(table.fileIO(), table.location());
+        schemaManager.commitChanges(SchemaChange.addColumn("v2", DataTypes.INT()));
+        for (int i = 0; i < 10; i++) {
+            schemaManager.commitChanges(SchemaChange.setOption("my.option." + i, "x"));
+        }
+        schemaManager.commitChanges(SchemaChange.addColumn("v3", DataTypes.INT()));
+        schemaManager.commitChanges(SchemaChange.dropColumn("v3"));
+        assertThat(schemaManager.latest().get().id()).isEqualTo(13);
+        assertThat(schemaManager.latest().get().highestFieldId()).isEqualTo(3);
+
+        // no data file and no Iceberg snapshot uses schemas 1..12, so they must never be read
+        for (long id = 1; id <= 12; id++) {
+            table.fileIO().delete(schemaManager.toSchemaPath(id), false);
+        }
+
+        table = table.copyWithLatestSchema();
+        write.close();
+        write = table.newWrite(commitUser);
+        commit.close();
+        commit = table.newCommit(commitUser);
+
+        write.write(GenericRow.of(2, 20, 200));
+        commit.commit(2, write.prepareCommit(false, 2));
+        IcebergMetadata metadata = icebergMetadata(table, 2);
+        // snapshot 1 is still retained and needs schema 0
+        assertThat(schemaIds(metadata)).containsExactly(0, 13);
+        assertThat(metadata.currentSchemaId()).isEqualTo(13);
+        // dropping v3 must not lower last-column-id
+        assertThat(metadata.lastColumnId()).isEqualTo(3);
+
+        write.write(GenericRow.of(3, 30, 300));
+        commit.commit(3, write.prepareCommit(false, 3));
+        write.write(GenericRow.of(4, 40, 400));
+        commit.commit(4, write.prepareCommit(false, 4));
+        metadata = icebergMetadata(table, 4);
+        assertThat(metadata.snapshots())
+                .extracting(s -> s.snapshotId())
+                .containsExactly(2L, 3L, 4L);
+        assertThat(schemaIds(metadata)).containsExactly(13);
+        assertThat(metadata.lastColumnId()).isEqualTo(3);
+
+        // the file written with schema 0 is read through field ids
+        assertThat(getIcebergResult())
+                .containsExactlyInAnyOrder(
+                        "Record(1, 10, null)",
+                        "Record(2, 20, 200)",
+                        "Record(3, 30, 300)",
+                        "Record(4, 40, 400)");
+
+        // a full rebuild also emits only the current schema
+        table.fileIO().delete(new Path(table.location(), "metadata"), true);
+        write.write(GenericRow.of(5, 50, 500));
+        commit.commit(5, write.prepareCommit(false, 5));
+        metadata = icebergMetadata(table, 5);
+        assertThat(metadata.snapshots()).hasSize(1);
+        assertThat(schemaIds(metadata)).containsExactly(13);
+        assertThat(metadata.lastColumnId()).isEqualTo(3);
+        assertThat(getIcebergResult())
+                .containsExactlyInAnyOrder(
+                        "Record(1, 10, null)",
+                        "Record(2, 20, 200)",
+                        "Record(3, 30, 300)",
+                        "Record(4, 40, 400)",
+                        "Record(5, 50, 500)");
+
+        write.close();
+        commit.close();
+    }
+
+    private static IcebergMetadata icebergMetadata(FileStoreTable table, long snapshotId) {
+        return IcebergMetadata.fromPath(
+                table.fileIO(),
+                new Path(table.location(), "metadata/v" + snapshotId + ".metadata.json"));
+    }
+
+    private static List<Integer> schemaIds(IcebergMetadata metadata) {
+        return metadata.schemas().stream()
+                .map(IcebergSchema::schemaId)
+                .collect(Collectors.toList());
+    }
+
     private int newestManifestHeaderSchemaId() throws Exception {
         org.apache.iceberg.Table icebergTable = getIcebergTable();
         // the manifest written for the current snapshot has the highest sequence number
