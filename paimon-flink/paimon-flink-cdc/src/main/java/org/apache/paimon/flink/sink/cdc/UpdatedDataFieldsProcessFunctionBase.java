@@ -58,6 +58,8 @@ public abstract class UpdatedDataFieldsProcessFunctionBase<I, O> extends Process
     private static final Logger LOG =
             LoggerFactory.getLogger(UpdatedDataFieldsProcessFunctionBase.class);
 
+    private static final int MAX_ALTER_ATTEMPTS = 3;
+
     protected final CatalogLoader catalogLoader;
     private final TypeMapping typeMapping;
 
@@ -106,33 +108,51 @@ public abstract class UpdatedDataFieldsProcessFunctionBase<I, O> extends Process
         this.caseSensitive = this.catalog.caseSensitive();
     }
 
-    protected void applySchemaChange(
-            SchemaManager schemaManager,
-            SchemaChange schemaChange,
-            Identifier identifier,
-            CdcSchema newSchema)
+    protected void applySchemaChanges(
+            SchemaManager schemaManager, Identifier identifier, CdcSchema newSchema)
             throws Exception {
-        if (schemaChange instanceof SchemaChange.AddColumn) {
-            try {
-                catalog.alterTable(identifier, schemaChange, false);
-            } catch (Catalog.ColumnAlreadyExistException e) {
-                // This is normal. For example when a table is split into multiple database tables,
-                // all these tables will be added the same column. However, schemaManager can't
-                // handle duplicated column adds, so we just catch the exception and log it.
-                if (LOG.isDebugEnabled()) {
-                    LOG.debug(
-                            "Failed to perform SchemaChange.AddColumn {}, "
-                                    + "possibly due to duplicated column name",
-                            schemaChange,
-                            e);
+        for (int attempt = 1; ; attempt++) {
+            TableSchema oldSchema =
+                    schemaManager.latestOrThrow("Table does not exist. This is unexpected.");
+            List<SchemaChange> changes = new ArrayList<>();
+            for (SchemaChange schemaChange : extractSchemaChanges(schemaManager, newSchema)) {
+                if (isSchemaChangeAccepted(oldSchema, schemaChange, identifier, newSchema)) {
+                    changes.add(schemaChange);
                 }
             }
+            if (changes.isEmpty()) {
+                return;
+            }
+            try {
+                catalog.alterTable(identifier, changes, false);
+                return;
+            } catch (Catalog.ColumnAlreadyExistException e) {
+                // Normal when several source tables add the same column; re-extract and retry.
+                if (attempt >= MAX_ALTER_ATTEMPTS) {
+                    throw e;
+                }
+                LOG.info(
+                        "Failed to apply schema changes to table {} (attempt {}/{}), "
+                                + "possibly due to duplicated column name, retrying: {}",
+                        identifier,
+                        attempt,
+                        MAX_ALTER_ATTEMPTS,
+                        e.getMessage());
+            }
+        }
+    }
+
+    private boolean isSchemaChangeAccepted(
+            TableSchema oldSchema,
+            SchemaChange schemaChange,
+            Identifier identifier,
+            CdcSchema newSchema) {
+        if (schemaChange instanceof SchemaChange.AddColumn) {
+            return true;
         } else if (schemaChange instanceof SchemaChange.UpdateColumnType) {
             SchemaChange.UpdateColumnType updateColumnType =
                     (SchemaChange.UpdateColumnType) schemaChange;
             String topLevelFieldName = updateColumnType.fieldNames()[0];
-            TableSchema oldSchema =
-                    schemaManager.latestOrThrow("Table does not exist. This is unexpected.");
             DataType oldTopLevelFieldType = findTopLevelType(oldSchema.fields(), topLevelFieldName);
             DataType newTopLevelFieldType = findTopLevelType(newSchema.fields(), topLevelFieldName);
 
@@ -140,8 +160,7 @@ public abstract class UpdatedDataFieldsProcessFunctionBase<I, O> extends Process
             // ARRAY<BIGINT> instead of just BIGINT)
             switch (canConvert(oldTopLevelFieldType, newTopLevelFieldType, typeMapping)) {
                 case CONVERT:
-                    catalog.alterTable(identifier, schemaChange, false);
-                    break;
+                    return true;
                 case EXCEPTION:
                     throw new UnsupportedOperationException(
                             String.format(
@@ -150,11 +169,12 @@ public abstract class UpdatedDataFieldsProcessFunctionBase<I, O> extends Process
                                     oldTopLevelFieldType,
                                     newTopLevelFieldType,
                                     identifier.getFullName()));
+                default:
+                    return false;
             }
-        } else if (schemaChange instanceof SchemaChange.UpdateColumnComment) {
-            catalog.alterTable(identifier, schemaChange, false);
-        } else if (schemaChange instanceof SchemaChange.UpdateComment) {
-            catalog.alterTable(identifier, schemaChange, false);
+        } else if (schemaChange instanceof SchemaChange.UpdateColumnComment
+                || schemaChange instanceof SchemaChange.UpdateComment) {
+            return true;
         } else {
             throw new UnsupportedOperationException(
                     "Unsupported schema change class "
